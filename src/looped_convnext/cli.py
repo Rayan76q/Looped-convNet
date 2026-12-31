@@ -10,7 +10,13 @@ from pathlib import Path
 from looped_convnext.adapters.local_store import LocalArtifactStore
 from looped_convnext.adapters.synthetic_dataset import SyntheticDatasetAdapter
 from looped_convnext.runner import run_experiment
-from looped_convnext.types import PrecisionMode, RunConfig, RunMode
+from looped_convnext.types import (
+    VALID_PRECISION_MODES,
+    VALID_RUN_MODES,
+    PrecisionMode,
+    RunConfig,
+    RunMode,
+)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -28,18 +34,17 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--num-classes", type=int, default=9)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--weight-decay", type=float, default=0.05)
-    parser.add_argument("--warmup-steps", type=int, default=0)
+    parser.add_argument("--warmup-steps", type=int, default=None)
     parser.add_argument("--ema-decay", type=float, default=0.999)
-    parser.add_argument("--drop-path-rate", type=float, default=0.0)
-    parser.add_argument("--mode", choices=["pilot", "sweep"], default="sweep")
-    parser.add_argument("--precision", choices=["auto", "fp32", "fp16", "bf16"], default="auto")
+    parser.add_argument("--mode", choices=VALID_RUN_MODES, default="sweep")
+    parser.add_argument("--precision", choices=VALID_PRECISION_MODES, default="auto")
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--output-dir", type=Path, required=True)
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Parse CLI arguments, run one experiment through the seam, and print JSON summary."""
+    """Parse CLI arguments, execute one Run through the seam, and print JSON summary."""
     args = _build_parser().parse_args(argv)
     mode: RunMode = args.mode
     precision: PrecisionMode = args.precision
@@ -57,7 +62,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         weight_decay=args.weight_decay,
         warmup_steps=args.warmup_steps,
         ema_decay=args.ema_decay,
-        drop_path_rate=args.drop_path_rate,
         mode=mode,
         precision=precision,
         device=args.device,
@@ -71,7 +75,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     store = LocalArtifactStore(root=args.output_dir)
     result = run_experiment(config, dataset_adapter, store)
-    print(json.dumps(result.to_dict(), sort_keys=True))
+    print(json.dumps(result.to_dict(), sort_keys=True, allow_nan=False))
     return 0
 
 

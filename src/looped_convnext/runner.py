@@ -15,9 +15,10 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, Dataset
 
-from looped_convnext.models.convnext_v2 import Backbone, adamw_parameter_groups
+from looped_convnext.models.convnext_v2 import Backbone
 from looped_convnext.models.registry import build_model
 from looped_convnext.types import (
+    VALID_PRECISION_MODES,
     ArtifactStore,
     DatasetAdapter,
     PrecisionMode,
@@ -27,6 +28,31 @@ from looped_convnext.types import (
     RunResult,
 )
 
+_NO_DECAY_LEAF_NAMES: frozenset[str] = frozenset({"bias", "gamma", "beta"})
+
+
+def adamw_parameter_groups(model: nn.Module, weight_decay: float) -> list[dict[str, Any]]:
+    """Split model parameters into decay and no_decay groups for AdamW.
+
+    Places 1-D parameters, biases, and GRN gamma/beta parameters into no_decay.
+    """
+    decay: list[nn.Parameter] = []
+    no_decay: list[nn.Parameter] = []
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        leaf_name = name.rsplit(".", 1)[-1]
+        if param.ndim == 1 or leaf_name in _NO_DECAY_LEAF_NAMES:
+            no_decay.append(param)
+        else:
+            decay.append(param)
+    groups: list[dict[str, Any]] = []
+    if decay:
+        groups.append({"params": decay, "weight_decay": weight_decay})
+    if no_decay:
+        groups.append({"params": no_decay, "weight_decay": 0.0})
+    return groups
+
 
 def resolve_precision_policy(
     precision: PrecisionMode,
@@ -35,6 +61,9 @@ def resolve_precision_policy(
     bf16_supported: bool | None = None,
 ) -> PrecisionPolicy:
     """Resolve mixed-precision dtype and GradScaler usage for a target device."""
+    if precision not in VALID_PRECISION_MODES:
+        raise ValueError(f"unsupported precision mode: {precision!r}")
+
     device_type = torch.device(device).type
     if device_type == "cpu":
         if precision in ("auto", "fp32"):
@@ -53,10 +82,9 @@ def resolve_precision_policy(
             return PrecisionPolicy(resolved_precision="fp32", use_grad_scaler=False)
         if precision == "fp16":
             return PrecisionPolicy(resolved_precision="fp16", use_grad_scaler=True)
-        if precision == "bf16":
-            if not has_bf16:
-                raise ValueError("bf16 requested on a CUDA device without native bf16 support")
-            return PrecisionPolicy(resolved_precision="bf16", use_grad_scaler=False)
+        if not has_bf16:
+            raise ValueError("bf16 requested on a CUDA device without native bf16 support")
+        return PrecisionPolicy(resolved_precision="bf16", use_grad_scaler=False)
 
     raise ValueError(f"Unsupported device type {device_type!r} for device {device!r}")
 
@@ -132,6 +160,12 @@ def _infinite_batches(
         yield from loader
 
 
+def _require_finite(name: str, value: float) -> float:
+    if not math.isfinite(value):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return value
+
+
 @torch.no_grad()
 def _evaluate(
     model: Backbone,
@@ -182,11 +216,20 @@ def run_experiment(
         seed=config.seed,
         mode=config.mode,
     )
-    model = build_model(
-        config.arm,
-        num_classes=config.num_classes,
-        drop_path_rate=config.drop_path_rate,
-    ).to(device)
+    if splits.num_classes != config.num_classes:
+        raise ValueError(
+            f"dataset num_classes ({splits.num_classes}) does not match "
+            f"config.num_classes ({config.num_classes})"
+        )
+    if splits.image_size != config.image_size:
+        raise ValueError(
+            f"dataset image_size ({splits.image_size}) does not match "
+            f"config.image_size ({config.image_size})"
+        )
+    if config.mode == "sweep" and splits.test is None:
+        raise ValueError("Sweep mode requires a test split in DatasetSplitBundle")
+
+    model = build_model(config.arm, num_classes=config.num_classes).to(device)
     param_count = model.count_parameters()
     flops_per_image = model.estimate_flops(config.image_size)
 
@@ -201,10 +244,11 @@ def run_experiment(
         batch_size=config.batch_size,
         seed=config.seed,
     )
+    warmup_steps = config.effective_warmup_steps
     final_train_loss = 0.0
     model.train()
     for step in range(config.steps):
-        lr_mult = _cosine_lr_multiplier(step, config.steps, config.warmup_steps)
+        lr_mult = _cosine_lr_multiplier(step, config.steps, warmup_steps)
         for group in optimizer.param_groups:
             group["lr"] = config.lr * lr_mult
 
@@ -218,16 +262,19 @@ def run_experiment(
             loss = criterion(logits, labels)
 
         if policy.use_grad_scaler:
+            scale_before = scaler.get_scale()
             scaler.scale(loss).backward()
             scaler.step(optimizer)
             scaler.update()
+            if scaler.get_scale() >= scale_before:
+                ema.update(model)
         else:
             loss.backward()
             optimizer.step()
-
-        ema.update(model)
+            ema.update(model)
         final_train_loss = float(loss.item())
 
+    final_train_loss = _require_finite("final_train_loss", final_train_loss)
     val_loss, val_acc = _evaluate(
         model,
         splits.val,
@@ -242,12 +289,15 @@ def run_experiment(
         device=device,
         precision=policy.resolved_precision,
     )
+    val_loss = _require_finite("val_loss", val_loss)
+    ema_val_loss = _require_finite("ema_val_loss", ema_val_loss)
 
     test_loss: float | None = None
     test_acc: float | None = None
     ema_test_loss: float | None = None
     ema_test_acc: float | None = None
-    if config.mode == "sweep" and splits.test is not None:
+    if config.mode == "sweep":
+        assert splits.test is not None
         test_loss, test_acc = _evaluate(
             model,
             splits.test,
@@ -262,6 +312,8 @@ def run_experiment(
             device=device,
             precision=policy.resolved_precision,
         )
+        test_loss = _require_finite("test_loss", test_loss)
+        ema_test_loss = _require_finite("ema_test_loss", ema_test_loss)
 
     wall_seconds = time.perf_counter() - start_time
     result = RunResult(

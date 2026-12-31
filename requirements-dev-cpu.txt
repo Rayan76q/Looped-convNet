@@ -1,0 +1,11 @@
+# Reproducible CPU-only local development environment (never installs CUDA wheels).
+# Usage:
+#   python3 -m venv .venv
+#   .venv/bin/pip install -r requirements-dev-cpu.txt
+#   .venv/bin/pip install --no-deps -e .
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.16.0+cpu
+numpy==2.6.0
+pytest==9.2.0
+mypy==2.5.0
+ruff==0.17.8

@@ -1,24 +1,29 @@
 """Seam tests for the Experiment Runner interface."""
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 import torch
+from torch.utils.data import Dataset
 
 from looped_convnext import (
     DatasetSplitBundle,
     LocalArtifactStore,
     RunConfig,
     RunMode,
+    RunResult,
     SyntheticDatasetAdapter,
-    adamw_parameter_groups,
     build_model,
     resolve_precision_policy,
     run_experiment,
 )
+from looped_convnext.cli import main as cli_main
+from looped_convnext.models.convnext_v2 import GlobalResponseNorm
+from looped_convnext.runner import adamw_parameter_groups
 
 
-def test_distinct_two_step_run_persists_metrics_and_checkpoint(tmp_path: Path) -> None:
+def test_distinct_two_step_run_persists_reloadable_metrics_and_checkpoint(tmp_path: Path) -> None:
     config = RunConfig(
         dataset="synthetic",
         arm="Distinct",
@@ -60,20 +65,16 @@ def test_distinct_two_step_run_persists_metrics_and_checkpoint(tmp_path: Path) -
     assert result.test_acc is not None and 0.0 <= result.test_acc <= 1.0
     assert result.ema_test_acc is not None and 0.0 <= result.ema_test_acc <= 1.0
 
-    reloaded_metrics = store.load_metrics(result.run_id)
-    assert reloaded_metrics["run_id"] == result.run_id
-    assert reloaded_metrics["param_count"] == 3_668_297
-    assert reloaded_metrics["flops_per_image"] == 1_971_982_848
-    assert reloaded_metrics["resolved_precision"] == "fp32"
-    assert reloaded_metrics["steps_completed"] == 2
-    assert reloaded_metrics["val_acc"] == result.val_acc
-    assert reloaded_metrics["ema_val_acc"] == result.ema_val_acc
+    reloaded = RunResult.from_dict(store.load_metrics(result.run_id))
+    assert reloaded == result
 
     checkpoint = store.load_checkpoint(result.run_id)
-    assert "model_state_dict" in checkpoint
-    assert "ema_state_dict" in checkpoint
-    assert "config" in checkpoint
-    assert checkpoint["config"]["arm"] == "Distinct"
+    reloaded_config = RunConfig(**checkpoint["config"])
+    assert reloaded_config == config
+    restored_model = build_model(reloaded_config.arm, num_classes=reloaded_config.num_classes)
+    restored_model.load_state_dict(checkpoint["model_state_dict"])
+    restored_ema = build_model(reloaded_config.arm, num_classes=reloaded_config.num_classes)
+    restored_ema.load_state_dict(checkpoint["ema_state_dict"])
 
 
 def test_fixed_steps_cycle_small_sample_deterministically_with_ema(tmp_path: Path) -> None:
@@ -82,12 +83,12 @@ def test_fixed_steps_cycle_small_sample_deterministically_with_ema(tmp_path: Pat
         arm="Distinct",
         sample_size=10,
         seed=7,
-        steps=5,
+        steps=6,
         batch_size=4,
         image_size=32,
         num_classes=9,
         lr=1e-2,
-        warmup_steps=1,
+        warmup_steps=2,
         ema_decay=0.5,
         mode="sweep",
         precision="auto",
@@ -106,7 +107,7 @@ def test_fixed_steps_cycle_small_sample_deterministically_with_ema(tmp_path: Pat
     res_a = run_experiment(config, adapter, store_a)
     res_b = run_experiment(config, adapter, store_b)
 
-    assert res_a.steps_completed == 5
+    assert res_a.steps_completed == 6
     assert res_a.final_train_loss == res_b.final_train_loss
     assert res_a.val_loss == res_b.val_loss
     assert res_a.ema_val_loss == res_b.ema_val_loss
@@ -119,6 +120,20 @@ def test_fixed_steps_cycle_small_sample_deterministically_with_ema(tmp_path: Pat
     assert torch.equal(online_w, ckpt_b["model_state_dict"]["head.weight"])
     assert torch.equal(ema_w, ckpt_b["ema_state_dict"]["head.weight"])
     assert not torch.allclose(online_w, ema_w)
+
+
+def test_default_warmup_is_five_percent_of_steps() -> None:
+    config = RunConfig(
+        dataset="pathmnist",
+        arm="Distinct",
+        sample_size=450,
+        seed=0,
+        steps=6000,
+        batch_size=128,
+        image_size=64,
+        num_classes=9,
+    )
+    assert config.effective_warmup_steps == 300
 
 
 def test_precision_policy_auto_and_overrides() -> None:
@@ -156,9 +171,11 @@ def test_precision_policy_auto_and_overrides() -> None:
         resolve_precision_policy("bf16", "cpu")
     with pytest.raises(ValueError, match="bf16"):
         resolve_precision_policy("bf16", "cuda", bf16_supported=False)
+    with pytest.raises(ValueError, match="unsupported precision"):
+        resolve_precision_policy("fp8", "cuda")  # type: ignore[arg-type]
 
 
-class _ExplodingTestDataset(torch.utils.data.Dataset[tuple[torch.Tensor, int]]):
+class _ExplodingTestDataset(Dataset[Any]):
     def __len__(self) -> int:
         raise AssertionError("Pilot mode must never inspect bundle.test")
 
@@ -166,7 +183,10 @@ class _ExplodingTestDataset(torch.utils.data.Dataset[tuple[torch.Tensor, int]]):
         raise AssertionError("Pilot mode must never read bundle.test")
 
 
-class _TestLeakAdapter:
+class _FixedBundleAdapter:
+    def __init__(self, bundle: DatasetSplitBundle) -> None:
+        self._bundle = bundle
+
     def load_splits(
         self,
         *,
@@ -174,23 +194,26 @@ class _TestLeakAdapter:
         seed: int,
         mode: RunMode,
     ) -> DatasetSplitBundle:
-        base = SyntheticDatasetAdapter(
-            image_size=32,
-            num_classes=10,
-            train_pool_size=16,
-            val_size=6,
-            test_size=6,
-        ).load_splits(sample_size=sample_size, seed=seed, mode=mode)
-        return DatasetSplitBundle(
+        return self._bundle
+
+
+def test_pilot_mode_refuses_to_evaluate_supplied_test_split(tmp_path: Path) -> None:
+    base = SyntheticDatasetAdapter(
+        image_size=32,
+        num_classes=10,
+        train_pool_size=16,
+        val_size=6,
+        test_size=6,
+    ).load_splits(sample_size=8, seed=1, mode="pilot")
+    adapter = _FixedBundleAdapter(
+        DatasetSplitBundle(
             train=base.train,
             val=base.val,
             test=_ExplodingTestDataset(),
             num_classes=10,
             image_size=32,
         )
-
-
-def test_pilot_mode_refuses_to_evaluate_supplied_test_split(tmp_path: Path) -> None:
+    )
     config = RunConfig(
         dataset="synthetic",
         arm="Distinct",
@@ -205,7 +228,7 @@ def test_pilot_mode_refuses_to_evaluate_supplied_test_split(tmp_path: Path) -> N
     )
     store = LocalArtifactStore(root=tmp_path)
 
-    result = run_experiment(config, _TestLeakAdapter(), store)
+    result = run_experiment(config, adapter, store)
 
     assert result.mode == "pilot"
     assert result.param_count == 3_668_554
@@ -216,32 +239,112 @@ def test_pilot_mode_refuses_to_evaluate_supplied_test_split(tmp_path: Path) -> N
     assert result.ema_test_acc is None
 
 
-def test_unregistered_arm_raises_value_error() -> None:
+def test_sweep_mode_rejects_missing_test_split_and_metadata_mismatch(tmp_path: Path) -> None:
+    store = LocalArtifactStore(root=tmp_path)
+    pilot_bundle = SyntheticDatasetAdapter(
+        image_size=32,
+        num_classes=10,
+        train_pool_size=16,
+        val_size=6,
+        test_size=6,
+    ).load_splits(sample_size=8, seed=1, mode="pilot")
+    config = RunConfig(
+        dataset="synthetic",
+        arm="Distinct",
+        sample_size=8,
+        seed=1,
+        steps=1,
+        batch_size=4,
+        image_size=32,
+        num_classes=10,
+        mode="sweep",
+        device="cpu",
+    )
+    with pytest.raises(ValueError, match="test split"):
+        run_experiment(config, _FixedBundleAdapter(pilot_bundle), store)
+
+    mismatch_adapter = SyntheticDatasetAdapter(
+        image_size=64,
+        num_classes=9,
+        train_pool_size=16,
+        val_size=6,
+        test_size=6,
+    )
+    with pytest.raises(ValueError, match="num_classes"):
+        run_experiment(config, mismatch_adapter, store)
+
+    size_mismatch_adapter = SyntheticDatasetAdapter(
+        image_size=64,
+        num_classes=10,
+        train_pool_size=16,
+        val_size=6,
+        test_size=6,
+    )
+    with pytest.raises(ValueError, match="image_size"):
+        run_experiment(config, size_mismatch_adapter, store)
+
+
+def test_unregistered_arm_raises_through_runner_seam(tmp_path: Path) -> None:
+    config = RunConfig(
+        dataset="synthetic",
+        arm="NoSuchArm",
+        sample_size=8,
+        seed=0,
+        steps=1,
+        batch_size=4,
+        image_size=32,
+        num_classes=9,
+        device="cpu",
+    )
+    adapter = SyntheticDatasetAdapter(
+        image_size=32,
+        num_classes=9,
+        train_pool_size=16,
+        val_size=4,
+        test_size=4,
+    )
     with pytest.raises(ValueError, match="Unknown Arm"):
-        build_model("NoSuchArm", num_classes=9)
+        run_experiment(config, adapter, LocalArtifactStore(root=tmp_path))
 
 
-def test_adamw_parameter_groups_exclude_1d_biases_and_grn() -> None:
+def test_adamw_parameter_groups_match_expected_distinct_literals() -> None:
     model = build_model("Distinct", num_classes=9)
     groups = adamw_parameter_groups(model, weight_decay=0.05)
     assert len(groups) == 2
-    by_name = {group["group_name"]: group for group in groups}
-    assert by_name["decay"]["weight_decay"] == 0.05
-    assert by_name["no_decay"]["weight_decay"] == 0.0
+    assert groups[0]["weight_decay"] == 0.05
+    assert groups[1]["weight_decay"] == 0.0
+    # Independent hand count for Mid-3stage Distinct (10 ConvNeXtV2Blocks):
+    # decay: 1 stem + 2 transitions + 10*(dw+pw1+pw2) + 1 head = 34 weight tensors.
+    # no_decay: 34 biases + 2*(stem+2 transitions+head_norm+10*norm) + 20 GRN (gamma,beta) = 82.
+    assert len(groups[0]["params"]) == 34
+    assert len(groups[1]["params"]) == 82
 
-    no_decay_ids = {id(param) for param in by_name["no_decay"]["params"]}
-    decay_ids = {id(param) for param in by_name["decay"]["params"]}
-    for name, param in model.named_parameters():
-        if param.ndim == 1 or name.endswith((".bias", ".gamma", ".beta")):
-            assert id(param) in no_decay_ids, f"expected {name} in no_decay"
-        else:
-            assert id(param) in decay_ids, f"expected {name} in decay"
+    params_by_name = dict(model.named_parameters())
+    no_decay_ids = {id(p) for p in groups[1]["params"]}
+    decay_ids = {id(p) for p in groups[0]["params"]}
+    assert id(params_by_name["stem.0.weight"]) in decay_ids
+    assert id(params_by_name["stages.2.blocks.0.dwconv.weight"]) in decay_ids
+    assert id(params_by_name["stem.0.bias"]) in no_decay_ids
+    assert id(params_by_name["head_norm.weight"]) in no_decay_ids
+    assert id(params_by_name["stages.2.blocks.0.grn.gamma"]) in no_decay_ids
+    assert id(params_by_name["stages.2.blocks.0.grn.beta"]) in no_decay_ids
+
+    # Bare top-level gamma/beta names on a standalone GRN also stay in no_decay.
+    bare_grn_groups = adamw_parameter_groups(GlobalResponseNorm(8), weight_decay=0.05)
+    assert len(bare_grn_groups) == 1
+    assert bare_grn_groups[0]["weight_decay"] == 0.0
+    assert len(bare_grn_groups[0]["params"]) == 2
+
+
+def test_local_store_rejects_nan_metrics_json(tmp_path: Path) -> None:
+    store = LocalArtifactStore(root=tmp_path)
+    with pytest.raises(ValueError, match="Out of range float values"):
+        store.save_metrics("bad__run", {"loss": float("nan")})
+    assert not store.metrics_path("bad__run").exists()
 
 
 def test_cli_runs_synthetic_distinct_end_to_end(tmp_path: Path) -> None:
-    from looped_convnext.cli import main
-
-    exit_code = main(
+    exit_code = cli_main(
         [
             "--dataset",
             "synthetic",
@@ -271,13 +374,9 @@ def test_cli_runs_synthetic_distinct_end_to_end(tmp_path: Path) -> None:
     assert exit_code == 0
     store = LocalArtifactStore(root=tmp_path)
     run_id = "synthetic__Distinct__n8__s3"
-    assert store.has_metrics(run_id)
+    assert store.metrics_path(run_id).is_file()
     metrics = store.load_metrics(run_id)
     assert metrics["param_count"] == 3_668_297
     assert metrics["flops_per_image"] == 1_971_982_848
     assert metrics["steps_completed"] == 2
     assert store.checkpoint_path(run_id).is_file()
-
-
-
-

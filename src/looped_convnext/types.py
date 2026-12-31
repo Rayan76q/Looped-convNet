@@ -11,8 +11,8 @@ PrecisionMode = Literal["auto", "fp32", "fp16", "bf16"]
 ResolvedPrecision = Literal["fp32", "fp16", "bf16"]
 RunMode = Literal["pilot", "sweep"]
 
-_VALID_MODES: frozenset[str] = frozenset({"pilot", "sweep"})
-_VALID_PRECISIONS: frozenset[str] = frozenset({"auto", "fp32", "fp16", "bf16"})
+VALID_RUN_MODES: tuple[RunMode, ...] = ("pilot", "sweep")
+VALID_PRECISION_MODES: tuple[PrecisionMode, ...] = ("auto", "fp32", "fp16", "bf16")
 
 
 @dataclass(frozen=True)
@@ -37,9 +37,8 @@ class RunConfig:
     num_classes: int
     lr: float = 1e-3
     weight_decay: float = 0.05
-    warmup_steps: int = 0
+    warmup_steps: int | None = None
     ema_decay: float = 0.999
-    drop_path_rate: float = 0.0
     mode: RunMode = "sweep"
     precision: PrecisionMode = "auto"
     device: str = "cpu"
@@ -63,19 +62,24 @@ class RunConfig:
             raise ValueError(f"lr must be positive, got {self.lr}")
         if self.weight_decay < 0.0:
             raise ValueError(f"weight_decay must be non-negative, got {self.weight_decay}")
-        if not 0 <= self.warmup_steps <= self.steps:
+        if self.warmup_steps is not None and not 0 <= self.warmup_steps <= self.steps:
             raise ValueError(
                 f"warmup_steps must be in [0, steps], got {self.warmup_steps} "
                 f"for steps={self.steps}"
             )
         if not 0.0 <= self.ema_decay < 1.0:
             raise ValueError(f"ema_decay must be in [0, 1), got {self.ema_decay}")
-        if not 0.0 <= self.drop_path_rate < 1.0:
-            raise ValueError(f"drop_path_rate must be in [0, 1), got {self.drop_path_rate}")
-        if self.mode not in _VALID_MODES:
+        if self.mode not in VALID_RUN_MODES:
             raise ValueError(f"mode must be 'pilot' or 'sweep', got {self.mode!r}")
-        if self.precision not in _VALID_PRECISIONS:
+        if self.precision not in VALID_PRECISION_MODES:
             raise ValueError(f"unsupported precision mode: {self.precision!r}")
+
+    @property
+    def effective_warmup_steps(self) -> int:
+        """Linear warmup steps, defaulting to 5% of total Steps."""
+        if self.warmup_steps is not None:
+            return self.warmup_steps
+        return self.steps // 20
 
     @property
     def run_id(self) -> str:
@@ -156,9 +160,6 @@ class ArtifactStore(Protocol):
 
     def load_metrics(self, run_id: str) -> dict[str, Any]:
         """Load persisted JSON metrics for a Run."""
-
-    def has_metrics(self, run_id: str) -> bool:
-        """Return True if completed metrics already exist for a Run."""
 
     def save_checkpoint(self, run_id: str, payload: dict[str, Any]) -> None:
         """Persist a model and EMA checkpoint for a Run."""

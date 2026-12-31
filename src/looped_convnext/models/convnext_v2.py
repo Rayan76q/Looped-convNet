@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any
 
 import torch
 import torch.nn as nn
@@ -14,7 +13,7 @@ class Backbone(nn.Module):
     """Base class for registered backbones exposing parameter and FLOPs accounting."""
 
     def count_parameters(self) -> int:
-        """Return the total number of trainable and buffer-free parameters."""
+        """Return total parameters (weights and biases, excluding buffers)."""
         return sum(param.numel() for param in self.parameters())
 
     def estimate_flops(self, image_size: int) -> int:
@@ -35,18 +34,6 @@ class LayerNorm2d(nn.Module):
         permuted = inputs.permute(0, 2, 3, 1)
         normalized = F.layer_norm(permuted, (permuted.shape[-1],), self.weight, self.bias, self.eps)
         return normalized.permute(0, 3, 1, 2)
-
-
-def drop_path(inputs: torch.Tensor, prob: float, training: bool) -> torch.Tensor:
-    """Apply per-sample stochastic depth during training."""
-    if prob == 0.0 or not training:
-        return inputs
-    keep_prob = 1.0 - prob
-    shape = (inputs.shape[0],) + (1,) * (inputs.ndim - 1)
-    mask = inputs.new_empty(shape).bernoulli_(keep_prob)
-    if keep_prob > 0.0:
-        mask.div_(keep_prob)
-    return inputs * mask
 
 
 class GlobalResponseNorm(nn.Module):
@@ -78,7 +65,7 @@ class ConvNeXtV2Block(nn.Module):
         self.grn = GlobalResponseNorm(4 * width)
         self.pwconv2 = nn.Linear(4 * width, width)
 
-    def forward(self, inputs: torch.Tensor, drop_path_prob: float = 0.0) -> torch.Tensor:
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
         outputs = self.dwconv(inputs)
         outputs = outputs.permute(0, 2, 3, 1)
         outputs = self.norm(outputs)
@@ -87,19 +74,14 @@ class ConvNeXtV2Block(nn.Module):
         outputs = self.grn(outputs)
         outputs = self.pwconv2(outputs)
         outputs = outputs.permute(0, 3, 1, 2)
-        outputs = drop_path(outputs, drop_path_prob, self.training)
-        return inputs + outputs
+        result: torch.Tensor = inputs + outputs
+        return result
 
 
 class RepeatedStage(nn.Module):
     """Execute a Stage's Blocks for a configured number of shared-weight Passes."""
 
-    def __init__(
-        self,
-        blocks: Sequence[ConvNeXtV2Block],
-        passes: int,
-        drop_path_probs: Sequence[float] | None = None,
-    ) -> None:
+    def __init__(self, blocks: Sequence[ConvNeXtV2Block], passes: int) -> None:
         super().__init__()
         if len(blocks) < 1:
             raise ValueError("blocks must contain at least one Block")
@@ -107,24 +89,12 @@ class RepeatedStage(nn.Module):
             raise ValueError(f"passes must be positive, got {passes}")
         self.blocks = nn.ModuleList(blocks)
         self.passes = passes
-        applications = len(blocks) * passes
-        if drop_path_probs is None:
-            self.drop_path_probs: tuple[float, ...] = (0.0,) * applications
-        else:
-            probs = tuple(float(value) for value in drop_path_probs)
-            if len(probs) != applications:
-                raise ValueError(
-                    f"expected {applications} drop_path_probs, got {len(probs)}"
-                )
-            self.drop_path_probs = probs
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
         outputs = inputs
-        app_idx = 0
         for _ in range(self.passes):
             for block in self.blocks:
-                outputs = block(outputs, drop_path_prob=self.drop_path_probs[app_idx])
-                app_idx += 1
+                outputs = block(outputs)
         return outputs
 
 
@@ -138,26 +108,14 @@ class ConvNeXtV2Backbone(Backbone):
         stage_depths: tuple[int, int, int],
         stage_passes: tuple[int, int, int],
         num_classes: int,
-        drop_path_rate: float = 0.0,
         kernel_size: int = 7,
     ) -> None:
         super().__init__()
-        if not 0.0 <= drop_path_rate < 1.0:
-            raise ValueError(f"drop_path_rate must be in [0, 1), got {drop_path_rate}")
         self.stage_widths = stage_widths
         self.stage_depths = stage_depths
         self.stage_passes = stage_passes
         self.num_classes = num_classes
         self.kernel_size = kernel_size
-
-        total_applications = sum(d * p for d, p in zip(stage_depths, stage_passes, strict=True))
-        if total_applications <= 1:
-            drop_rates: list[float] = [0.0] * total_applications
-        else:
-            drop_rates = [
-                drop_path_rate * idx / (total_applications - 1)
-                for idx in range(total_applications)
-            ]
 
         w1, w2, w3 = stage_widths
         self.stem = nn.Sequential(
@@ -166,13 +124,9 @@ class ConvNeXtV2Backbone(Backbone):
         )
 
         stages: list[RepeatedStage] = []
-        offset = 0
         for width, depth, passes in zip(stage_widths, stage_depths, stage_passes, strict=True):
-            applications = depth * passes
-            stage_probs = drop_rates[offset : offset + applications]
-            offset += applications
             blocks = [ConvNeXtV2Block(width, kernel_size=kernel_size) for _ in range(depth)]
-            stages.append(RepeatedStage(blocks, passes=passes, drop_path_probs=stage_probs))
+            stages.append(RepeatedStage(blocks, passes=passes))
         self.stages = nn.ModuleList(stages)
 
         self.transitions = nn.ModuleList(
@@ -246,25 +200,3 @@ class ConvNeXtV2Backbone(Backbone):
             + d3 * p3 * block_flops(w3, h3)
             + head_flops
         )
-
-
-def adamw_parameter_groups(model: nn.Module, weight_decay: float) -> list[dict[str, Any]]:
-    """Split model parameters into decay and no_decay groups for AdamW.
-
-    Places 1-D parameters, biases, and GRN gamma/beta parameters into no_decay.
-    """
-    decay: list[nn.Parameter] = []
-    no_decay: list[nn.Parameter] = []
-    for name, param in model.named_parameters():
-        if not param.requires_grad:
-            continue
-        if param.ndim == 1 or name.endswith((".bias", ".gamma", ".beta")):
-            no_decay.append(param)
-        else:
-            decay.append(param)
-    if not decay or not no_decay:
-        raise ValueError("expected both decay and no_decay AdamW parameter groups")
-    return [
-        {"params": decay, "weight_decay": weight_decay, "group_name": "decay"},
-        {"params": no_decay, "weight_decay": 0.0, "group_name": "no_decay"},
-    ]
