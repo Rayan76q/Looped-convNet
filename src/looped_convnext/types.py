@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sized
+from collections.abc import Sequence, Sized
 from dataclasses import asdict, dataclass
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -206,3 +206,25 @@ class ArtifactStore(Protocol):
 
     def load_checkpoint(self, run_id: str) -> dict[str, Any]:
         """Load a persisted checkpoint for a Run."""
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    """Structured result returned by a CommandExecutor invocation."""
+
+    args: tuple[str, ...]
+    returncode: int
+    stdout: str = ""
+    stderr: str = ""
+
+
+class CommandExecutor(Protocol):
+    """Adapter interface executing external CLI commands for Colab Jobs."""
+
+    def run(
+        self,
+        args: Sequence[str],
+        *,
+        input_text: str | None = None,
+    ) -> CommandResult:
+        """Execute args with optional stdin text and return the captured result."""
