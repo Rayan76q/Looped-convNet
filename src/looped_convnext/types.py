@@ -111,6 +111,7 @@ class DatasetSplitBundle:
     test: Dataset[Any] | None
     num_classes: int
     image_size: int
+    train_indices: tuple[int, ...] | None = None
 
 
 class DatasetAdapter(Protocol):
