@@ -14,11 +14,16 @@ import pytest
 from looped_convnext.adapters.subprocess_executor import SubprocessCommandExecutor
 from looped_convnext.colab_cli import main as colab_cli_main
 from looped_convnext.colab_launcher import (
+    VALID_COLAB_PRESETS,
     ColabCommandError,
     ColabGpu,
     ColabJobLauncher,
     ColabJobSpec,
+    ColabPresetName,
+    build_preset_job_spec,
 )
+from looped_convnext.probe_cli import _build_parser as build_probe_parser
+from looped_convnext.shard_cli import _build_parser as build_shard_parser
 from looped_convnext.types import CommandResult
 
 
@@ -652,3 +657,98 @@ def test_fallback_notebook_matches_cli_runner_entrypoint() -> None:
         cli_executor = FakeCommandExecutor()
         submit_result = ColabJobLauncher(cli_executor).submit(expected_spec)
         assert call.args == submit_result.remote_command
+
+
+@pytest.mark.parametrize(
+    ("preset", "expected_session", "expected_kind", "expected_seeds", "expected_dataset"),
+    [
+        ("smoke-test", "lc-smoke-test-pathmnist-s0", "shard", [0], "pathmnist"),
+        ("pilot", "lc-pilot-pathmnist-s0", "shard", [0], "pathmnist"),
+        ("pathmnist-sweep-a", "lc-sweep-pathmnist-s0-1-2", "shard", [0, 1, 2], "pathmnist"),
+        ("pathmnist-sweep-b", "lc-sweep-pathmnist-s3-4", "shard", [3, 4], "pathmnist"),
+        ("cifar10-confirm", "lc-sweep-cifar10-s0-1-2-3-4", "shard", [0, 1, 2, 3, 4], "cifar10"),
+        ("probes", "lc-probes-pathmnist-s0-1-2-3-4", "probe", [0, 1, 2, 3, 4], "pathmnist"),
+    ],
+)
+def test_named_presets_default_t4_and_match_cli_and_notebook(
+    capsys: pytest.CaptureFixture[str],
+    preset: ColabPresetName,
+    expected_session: str,
+    expected_kind: str,
+    expected_seeds: list[int],
+    expected_dataset: str,
+) -> None:
+    assert preset in VALID_COLAB_PRESETS
+
+    cli_executor = FakeCommandExecutor()
+    code = colab_cli_main(["submit", "--preset", preset], executor=cli_executor)
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["gpu"] == "T4"
+    assert payload["session_name"] == expected_session
+    assert payload["seeds"] == expected_seeds
+    assert cli_executor.calls[0].args == ("colab", "new", "-s", expected_session, "--gpu", "T4")
+
+    remote_command = tuple(payload["remote_command"])
+    assert expected_dataset in remote_command
+    if expected_kind == "shard":
+        assert remote_command[:3] == ("python", "-m", "looped_convnext.shard_cli")
+        build_shard_parser().parse_args(list(remote_command[3:]))
+    else:
+        assert remote_command[:3] == ("python", "-m", "looped_convnext.probe_cli")
+        assert "--all-checkpoints" in remote_command
+        build_probe_parser().parse_args(list(remote_command[3:]))
+
+    notebook_path = Path(__file__).resolve().parents[1] / "colab" / "runner.ipynb"
+    notebook = json.loads(notebook_path.read_text(encoding="utf-8"))
+    code_cells = [
+        "".join(cell["source"]) for cell in notebook["cells"] if cell["cell_type"] == "code"
+    ]
+    nb_executor = FakeCommandExecutor()
+    namespace: dict[str, object] = {"COMMAND_EXECUTOR": nb_executor}
+    exec(code_cells[0], namespace)
+    namespace["PRESET"] = preset
+    exec(code_cells[3], namespace)
+    assert len(nb_executor.calls) == 1
+    assert nb_executor.calls[0].args == remote_command
+
+
+def test_preset_overrides_extra_args_and_invalid_preset_rejection(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    override_executor = FakeCommandExecutor()
+    code = colab_cli_main(
+        [
+            "submit",
+            "--preset",
+            "pathmnist-sweep-a",
+            "--gpu",
+            "L4",
+            "--seeds",
+            "1,2",
+            "--extra-arg=--residual-scale",
+            "--extra-arg=1/R",
+        ],
+        executor=override_executor,
+    )
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["gpu"] == "L4"
+    assert payload["seeds"] == [1, 2]
+    assert payload["remote_command"][-2:] == ["--residual-scale", "1/R"]
+
+    smoke_override = build_preset_job_spec("smoke-test", dataset="cifar10", seeds=(2,))
+    assert smoke_override.resolved_session_name == "lc-pilot-cifar10-s2"
+    assert smoke_override.gpu == "T4"
+
+    with pytest.raises(ValueError, match="unsupported preset"):
+        build_preset_job_spec("unknown-preset")  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="mode='pilot'"):
+        build_preset_job_spec("probes", mode="pilot")
+
+    bad_executor = FakeCommandExecutor()
+    with pytest.raises(SystemExit) as exc_info:
+        colab_cli_main(["submit", "--preset", "bad-preset"], executor=bad_executor)
+    assert exc_info.value.code == 2
+    assert bad_executor.calls == []

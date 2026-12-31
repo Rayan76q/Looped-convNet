@@ -16,15 +16,18 @@ from looped_convnext.analysis import (
 )
 from looped_convnext.colab_launcher import (
     VALID_COLAB_GPUS,
+    VALID_COLAB_PRESETS,
     ColabCommandError,
     ColabGpu,
     ColabJobLauncher,
     ColabJobSpec,
+    ColabPresetName,
     FetchResult,
     SessionStatus,
     StatusResult,
     StopResult,
     SubmitResult,
+    build_preset_job_spec,
     execute_job_command,
 )
 from looped_convnext.data_audit import AuditCheckResult, DataAuditReport, audit_dataset
@@ -77,6 +80,7 @@ __all__ = [
     "ColabGpu",
     "ColabJobLauncher",
     "ColabJobSpec",
+    "ColabPresetName",
     "CommandExecutor",
     "CommandResult",
     "DataAuditReport",
@@ -109,9 +113,11 @@ __all__ = [
     "SweepShardConfig",
     "SyntheticDatasetAdapter",
     "VALID_COLAB_GPUS",
+    "VALID_COLAB_PRESETS",
     "VALID_RESIDUAL_SCALES",
     "audit_dataset",
     "build_model",
+    "build_preset_job_spec",
     "compute_mcnemar_test",
     "compute_nll_and_ece",
     "compute_paired_ci",

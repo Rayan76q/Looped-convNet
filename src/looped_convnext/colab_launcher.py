@@ -18,14 +18,33 @@ from looped_convnext.types import (
 )
 
 ColabGpu = Literal["T4", "L4", "A100"]
+ColabRunnerKind = Literal["shard", "probe"]
+ColabPresetName = Literal[
+    "smoke-test",
+    "pilot",
+    "pathmnist-sweep-a",
+    "pathmnist-sweep-b",
+    "cifar10-confirm",
+    "probes",
+]
 
 VALID_COLAB_GPUS: tuple[ColabGpu, ...] = ("T4", "L4", "A100")
+VALID_COLAB_RUNNER_KINDS: tuple[ColabRunnerKind, ...] = ("shard", "probe")
+VALID_COLAB_PRESETS: tuple[ColabPresetName, ...] = (
+    "smoke-test",
+    "pilot",
+    "pathmnist-sweep-a",
+    "pathmnist-sweep-b",
+    "cifar10-confirm",
+    "probes",
+)
 DEFAULT_COLAB_GPU: ColabGpu = "T4"
 DEFAULT_DRIVE_MOUNT_PATH = "/content/drive"
 DEFAULT_DRIVE_OUTPUT_DIR = "/content/drive/MyDrive/Looped-convNet/outputs"
 DEFAULT_REPO_URL = "https://github.com/Rayan76q/Looped-convNet.git"
 DEFAULT_REMOTE_REPO_DIR = "/content/Looped-convNet"
 RUNNER_ENTRYPOINT: tuple[str, ...] = ("python", "-m", "looped_convnext.shard_cli")
+PROBE_ENTRYPOINT: tuple[str, ...] = ("python", "-m", "looped_convnext.probe_cli")
 
 _SESSION_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 _SANITIZE_RE = re.compile(r"[^A-Za-z0-9_-]+")
@@ -110,11 +129,14 @@ class ColabJobSpec:
     git_ref: str = "main"
     remote_repo_dir: str = DEFAULT_REMOTE_REPO_DIR
     extra_args: tuple[str, ...] = ()
+    runner_kind: ColabRunnerKind = "shard"
 
     def __post_init__(self) -> None:
         if self.gpu not in VALID_COLAB_GPUS:
             supported = ", ".join(VALID_COLAB_GPUS)
             raise ValueError(f"unsupported gpu {self.gpu!r}; supported: {supported}")
+        if self.runner_kind not in VALID_COLAB_RUNNER_KINDS:
+            raise ValueError(f"unsupported runner_kind: {self.runner_kind!r}")
         if not self.dataset or self.dataset != self.dataset.strip():
             raise ValueError(
                 f"dataset must be non-empty with no surrounding whitespace, got {self.dataset!r}"
@@ -160,11 +182,156 @@ class ColabJobSpec:
             return self.session_name
         sanitized_dataset = _SANITIZE_RE.sub("-", self.dataset.lower()).strip("-") or "dataset"
         seed_label = "-".join(str(seed) for seed in self.seeds)
-        return f"lc-{self.mode}-{sanitized_dataset}-s{seed_label}"
+        kind_tag = "probes" if self.runner_kind == "probe" else self.mode
+        return f"lc-{kind_tag}-{sanitized_dataset}-s{seed_label}"
+
+
+@dataclass(frozen=True)
+class _PresetDefaults:
+    runner_kind: ColabRunnerKind
+    dataset: str
+    mode: RunMode
+    seeds: tuple[int, ...]
+    extra_args: tuple[str, ...]
+    session_name: str | None = None
+
+
+_PRESET_DEFAULTS: dict[ColabPresetName, _PresetDefaults] = {
+    "smoke-test": _PresetDefaults(
+        runner_kind="shard",
+        dataset="pathmnist",
+        mode="pilot",
+        seeds=(0,),
+        session_name="lc-smoke-test-pathmnist-s0",
+        extra_args=(
+            "--download",
+            "--arms",
+            "Distinct",
+            "--sample-sizes",
+            "450",
+            "--pilot-lrs",
+            "0.001",
+            "--pilot-residual-scales",
+            "1.0",
+            "--steps",
+            "20",
+            "--checkpoint-retention",
+            "none",
+            "--report-name",
+            "smoke_test__pathmnist__s0",
+        ),
+    ),
+    "pilot": _PresetDefaults(
+        runner_kind="shard",
+        dataset="pathmnist",
+        mode="pilot",
+        seeds=(0,),
+        extra_args=("--download",),
+    ),
+    "pathmnist-sweep-a": _PresetDefaults(
+        runner_kind="shard",
+        dataset="pathmnist",
+        mode="sweep",
+        seeds=(0, 1, 2),
+        extra_args=("--download",),
+    ),
+    "pathmnist-sweep-b": _PresetDefaults(
+        runner_kind="shard",
+        dataset="pathmnist",
+        mode="sweep",
+        seeds=(3, 4),
+        extra_args=("--download",),
+    ),
+    "cifar10-confirm": _PresetDefaults(
+        runner_kind="shard",
+        dataset="cifar10",
+        mode="sweep",
+        seeds=(0, 1, 2, 3, 4),
+        extra_args=("--download",),
+    ),
+    "probes": _PresetDefaults(
+        runner_kind="probe",
+        dataset="pathmnist",
+        mode="sweep",
+        seeds=(0, 1, 2, 3, 4),
+        extra_args=("--download",),
+    ),
+}
+
+
+def build_preset_job_spec(
+    preset: ColabPresetName,
+    *,
+    dataset: str | None = None,
+    mode: RunMode | None = None,
+    seeds: tuple[int, ...] | None = None,
+    gpu: ColabGpu | None = None,
+    drive_mount_path: str = DEFAULT_DRIVE_MOUNT_PATH,
+    drive_output_dir: str = DEFAULT_DRIVE_OUTPUT_DIR,
+    resume: bool | None = None,
+    precision: PrecisionMode = "auto",
+    session_name: str | None = None,
+    repo_url: str = DEFAULT_REPO_URL,
+    git_ref: str = "main",
+    remote_repo_dir: str = DEFAULT_REMOTE_REPO_DIR,
+    extra_args: tuple[str, ...] = (),
+) -> ColabJobSpec:
+    """Build a validated T4-default ColabJobSpec from a named workflow preset."""
+    if preset not in _PRESET_DEFAULTS:
+        supported = ", ".join(VALID_COLAB_PRESETS)
+        raise ValueError(f"unsupported preset {preset!r}; supported: {supported}")
+    defaults = _PRESET_DEFAULTS[preset]
+    if defaults.runner_kind == "probe" and mode == "pilot":
+        raise ValueError("preset 'probes' does not support mode='pilot'")
+
+    resolved_dataset = dataset if dataset is not None else defaults.dataset
+    resolved_mode = mode if mode is not None else defaults.mode
+    resolved_seeds = normalize_seeds(seeds) if seeds is not None else defaults.seeds
+    resolved_gpu = gpu if gpu is not None else DEFAULT_COLAB_GPU
+    resolved_resume = resume if resume is not None else True
+
+    if session_name is not None:
+        resolved_session: str | None = session_name
+    elif resolved_dataset == defaults.dataset and resolved_seeds == defaults.seeds:
+        resolved_session = defaults.session_name
+    else:
+        resolved_session = None
+
+    return ColabJobSpec(
+        dataset=resolved_dataset,
+        mode=resolved_mode,
+        seeds=resolved_seeds,
+        gpu=resolved_gpu,
+        drive_mount_path=drive_mount_path,
+        drive_output_dir=drive_output_dir,
+        resume=resolved_resume,
+        precision=precision,
+        session_name=resolved_session,
+        repo_url=repo_url,
+        git_ref=git_ref,
+        remote_repo_dir=remote_repo_dir,
+        extra_args=(*defaults.extra_args, *extra_args),
+        runner_kind=defaults.runner_kind,
+    )
 
 
 def build_remote_runner_command(spec: ColabJobSpec) -> tuple[str, ...]:
     """Build the shared Python runner command invoked by CLI and notebook."""
+    if spec.runner_kind == "probe":
+        return (
+            *PROBE_ENTRYPOINT,
+            "--all-checkpoints",
+            "--dataset",
+            spec.dataset,
+            "--seeds",
+            ",".join(str(seed) for seed in spec.seeds),
+            "--output-dir",
+            spec.drive_output_dir,
+            "--resume" if spec.resume else "--no-resume",
+            "--device",
+            "cuda",
+            *spec.extra_args,
+        )
     return (
         *RUNNER_ENTRYPOINT,
         "--dataset",

@@ -17,10 +17,13 @@ from looped_convnext.colab_launcher import (
     DEFAULT_REMOTE_REPO_DIR,
     DEFAULT_REPO_URL,
     VALID_COLAB_GPUS,
+    VALID_COLAB_PRESETS,
     ColabCommandError,
     ColabGpu,
     ColabJobLauncher,
     ColabJobSpec,
+    ColabPresetName,
+    build_preset_job_spec,
     parse_seed_shard,
 )
 from looped_convnext.types import (
@@ -44,13 +47,18 @@ def _build_parser() -> argparse.ArgumentParser:
         "submit",
         help="Provision a Colab session, mount Google Drive, and launch a Shard.",
     )
-    submit_parser.add_argument("--dataset", default="pathmnist")
-    submit_parser.add_argument("--mode", choices=VALID_RUN_MODES, default="sweep")
-    submit_parser.add_argument("--seeds", default="0,1,2")
+    submit_parser.add_argument(
+        "--preset",
+        choices=VALID_COLAB_PRESETS,
+        default=None,
+    )
+    submit_parser.add_argument("--dataset", default=None)
+    submit_parser.add_argument("--mode", choices=VALID_RUN_MODES, default=None)
+    submit_parser.add_argument("--seeds", default=None)
     submit_parser.add_argument(
         "--gpu",
         choices=VALID_COLAB_GPUS,
-        default=DEFAULT_COLAB_GPU,
+        default=None,
     )
     submit_parser.add_argument("--session", default=None)
     submit_parser.add_argument("--drive-mount-path", default=DEFAULT_DRIVE_MOUNT_PATH)
@@ -58,7 +66,7 @@ def _build_parser() -> argparse.ArgumentParser:
     submit_parser.add_argument(
         "--resume",
         action=argparse.BooleanOptionalAction,
-        default=True,
+        default=None,
     )
     submit_parser.add_argument(
         "--precision",
@@ -110,24 +118,44 @@ def main(
     payload: dict[str, Any]
     try:
         if args.subcommand == "submit":
-            mode: RunMode = args.mode
-            gpu: ColabGpu = args.gpu
             precision: PrecisionMode = args.precision
-            spec = ColabJobSpec(
-                dataset=args.dataset,
-                mode=mode,
-                seeds=parse_seed_shard(args.seeds),
-                gpu=gpu,
-                drive_mount_path=args.drive_mount_path,
-                drive_output_dir=args.drive_output_dir,
-                resume=args.resume,
-                precision=precision,
-                session_name=args.session,
-                repo_url=args.repo_url,
-                git_ref=args.git_ref,
-                remote_repo_dir=args.remote_repo_dir,
-                extra_args=tuple(args.extra_arg),
-            )
+            seeds = parse_seed_shard(args.seeds) if args.seeds is not None else None
+            mode_override: RunMode | None = args.mode
+            gpu_override: ColabGpu | None = args.gpu
+            if args.preset is not None:
+                preset_name: ColabPresetName = args.preset
+                spec = build_preset_job_spec(
+                    preset_name,
+                    dataset=args.dataset,
+                    mode=mode_override,
+                    seeds=seeds,
+                    gpu=gpu_override,
+                    drive_mount_path=args.drive_mount_path,
+                    drive_output_dir=args.drive_output_dir,
+                    resume=args.resume,
+                    precision=precision,
+                    session_name=args.session,
+                    repo_url=args.repo_url,
+                    git_ref=args.git_ref,
+                    remote_repo_dir=args.remote_repo_dir,
+                    extra_args=tuple(args.extra_arg),
+                )
+            else:
+                spec = ColabJobSpec(
+                    dataset=args.dataset if args.dataset is not None else "pathmnist",
+                    mode=mode_override if mode_override is not None else "sweep",
+                    seeds=seeds if seeds is not None else (0, 1, 2),
+                    gpu=gpu_override if gpu_override is not None else DEFAULT_COLAB_GPU,
+                    drive_mount_path=args.drive_mount_path,
+                    drive_output_dir=args.drive_output_dir,
+                    resume=args.resume if args.resume is not None else True,
+                    precision=precision,
+                    session_name=args.session,
+                    repo_url=args.repo_url,
+                    git_ref=args.git_ref,
+                    remote_repo_dir=args.remote_repo_dir,
+                    extra_args=tuple(args.extra_arg),
+                )
             payload = launcher.submit(spec).to_dict()
         elif args.subcommand == "status":
             payload = launcher.status(args.session).to_dict()
