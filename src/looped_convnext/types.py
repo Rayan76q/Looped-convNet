@@ -55,6 +55,7 @@ class RunConfig:
     precision: PrecisionMode = "auto"
     residual_scale: ResidualScaleMode = "1.0"
     device: str = "cpu"
+    run_id_suffix: str = ""
 
     def __post_init__(self) -> None:
         if not self.dataset:
@@ -87,6 +88,13 @@ class RunConfig:
         if self.precision not in VALID_PRECISION_MODES:
             raise ValueError(f"unsupported precision mode: {self.precision!r}")
         validate_residual_scale(self.residual_scale)
+        if self.run_id_suffix and (
+            self.run_id_suffix != self.run_id_suffix.strip()
+            or "/" in self.run_id_suffix
+            or "\\" in self.run_id_suffix
+            or ".." in self.run_id_suffix
+        ):
+            raise ValueError(f"unsafe run_id_suffix: {self.run_id_suffix!r}")
 
     @property
     def effective_warmup_steps(self) -> int:
@@ -98,7 +106,10 @@ class RunConfig:
     @property
     def run_id(self) -> str:
         """Deterministic identifier for this Run across Shards."""
-        return f"{self.dataset}__{self.arm}__n{self.sample_size}__s{self.seed}"
+        base = f"{self.dataset}__{self.arm}__n{self.sample_size}__s{self.seed}"
+        if self.run_id_suffix:
+            return f"{base}__{self.run_id_suffix}"
+        return base
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this config into JSON-compatible primitives."""
@@ -181,6 +192,7 @@ class RunResult:
     ema_test_acc: float | None
     wall_seconds: float
     config: dict[str, Any]
+    peak_vram_mb: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this result to a JSON-compatible dictionary."""
@@ -206,6 +218,18 @@ class ArtifactStore(Protocol):
 
     def load_checkpoint(self, run_id: str) -> dict[str, Any]:
         """Load a persisted checkpoint for a Run."""
+
+    def has_metrics(self, run_id: str) -> bool:
+        """Return True when persisted metrics JSON exists and parses as a valid dict."""
+
+    def delete_checkpoint(self, run_id: str) -> None:
+        """Remove a persisted checkpoint if present without touching metrics."""
+
+    def save_report(self, name: str, payload: dict[str, Any]) -> None:
+        """Persist a summary JSON report under the store root."""
+
+    def load_report(self, name: str) -> dict[str, Any]:
+        """Load a persisted summary JSON report from the store root."""
 
 
 @dataclass(frozen=True)

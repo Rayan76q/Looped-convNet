@@ -224,6 +224,9 @@ def run_experiment(
     if config.mode == "sweep" and splits.test is None:
         raise ValueError("Sweep mode requires a test split in DatasetSplitBundle")
 
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+
     model = build_model(
         config.arm,
         num_classes=config.num_classes,
@@ -314,6 +317,13 @@ def run_experiment(
         test_loss = _require_finite("test_loss", test_loss)
         ema_test_loss = _require_finite("ema_test_loss", ema_test_loss)
 
+    peak_vram_mb: float | None = None
+    if device.type == "cuda":
+        peak_vram_mb = _require_finite(
+            "peak_vram_mb",
+            float(torch.cuda.max_memory_allocated(device)) / (1024.0 * 1024.0),
+        )
+
     wall_seconds = time.perf_counter() - start_time
     result = RunResult(
         run_id=config.run_id,
@@ -338,6 +348,7 @@ def run_experiment(
         ema_test_acc=ema_test_acc,
         wall_seconds=wall_seconds,
         config=config.to_dict(),
+        peak_vram_mb=peak_vram_mb,
     )
 
     store.save_checkpoint(
