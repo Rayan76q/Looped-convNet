@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence, Sized
 from dataclasses import asdict, dataclass
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -18,6 +19,17 @@ RunMode = Literal["pilot", "sweep"]
 VALID_RESIDUAL_SCALES: tuple[ResidualScaleMode, ...] = ("1.0", "1/R")
 VALID_RUN_MODES: tuple[RunMode, ...] = ("pilot", "sweep")
 VALID_PRECISION_MODES: tuple[PrecisionMode, ...] = ("auto", "fp32", "fp16", "bf16")
+
+
+class NonFiniteMetricError(ValueError):
+    """Raised when a training, evaluation, or Probe metric becomes NaN or infinite."""
+
+
+def require_finite(name: str, value: float) -> float:
+    """Validate that value is finite or raise NonFiniteMetricError."""
+    if not math.isfinite(value):
+        raise NonFiniteMetricError(f"{name} must be finite, got {value!r}")
+    return value
 
 
 def validate_residual_scale(residual_scale: ResidualScaleMode) -> ResidualScaleMode:
@@ -263,6 +275,12 @@ class ArtifactStore(Protocol):
 
     def load_report(self, name: str) -> dict[str, Any]:
         """Load a persisted summary JSON report from the store root."""
+
+    def save_probe(self, probe_id: str, payload: dict[str, Any]) -> None:
+        """Persist JSON diagnostics for a Probe."""
+
+    def load_probe(self, probe_id: str) -> dict[str, Any]:
+        """Load persisted JSON diagnostics for a Probe."""
 
 
 @dataclass(frozen=True)

@@ -20,6 +20,13 @@ from looped_convnext.colab_launcher import (
 from looped_convnext.data_audit import AuditCheckResult, DataAuditReport, audit_dataset
 from looped_convnext.models.convnext_v2 import Backbone, PassObserver
 from looped_convnext.models.registry import build_model, registered_arms
+from looped_convnext.probes import (
+    ProbeConfig,
+    ProbeResult,
+    compute_nll_and_ece,
+    fit_temperature,
+    run_probes,
+)
 from looped_convnext.runner import resolve_precision_policy, run_experiment
 from looped_convnext.shard_runner import (
     CheckpointRetention,
@@ -73,6 +80,8 @@ __all__ = [
     "PilotShardConfig",
     "PrecisionMode",
     "PrecisionPolicy",
+    "ProbeConfig",
+    "ProbeResult",
     "ResidualScaleMode",
     "ResolvedPrecision",
     "RunConfig",
@@ -90,10 +99,13 @@ __all__ = [
     "VALID_RESIDUAL_SCALES",
     "audit_dataset",
     "build_model",
+    "compute_nll_and_ece",
     "execute_job_command",
+    "fit_temperature",
     "registered_arms",
     "resolve_precision_policy",
     "run_experiment",
+    "run_probes",
     "run_pilot_shard",
     "run_sweep_shard",
 ]

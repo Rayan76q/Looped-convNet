@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import Literal, Protocol, runtime_checkable
 
 import torch
 import torch.nn as nn
@@ -12,6 +14,48 @@ import torch.nn.functional as F
 from looped_convnext.types import ResidualScaleMode, validate_residual_scale
 
 PassObserver = Callable[[int, torch.Tensor], None]
+PassIndexMode = Literal["clamp_last", "piecewise_horizon"]
+PassFilterPolicy = Literal["shared", "per_pass"]
+
+
+@dataclass(frozen=True)
+class PassTrajectory:
+    """Intermediate and final outputs from one repeated-Pass forward evaluation."""
+
+    entry_features: torch.Tensor
+    pass_outputs: tuple[torch.Tensor, ...]
+    early_exit_logits: tuple[torch.Tensor, ...]
+    final_logits: torch.Tensor
+
+
+@runtime_checkable
+class RepeatedPassProbeable(Protocol):
+    """Architecture-neutral protocol for zero-retraining repeated-Pass probing."""
+
+    @property
+    def repeated_passes(self) -> int:
+        """Number of configured Passes in the probed repeated block or Stage."""
+
+    @property
+    def repeated_residual_multiplier(self) -> float:
+        """Residual multiplier applied to each Block in the probed repeated segment."""
+
+    @property
+    def repeated_pass_filter_policy(self) -> PassFilterPolicy:
+        """Whether spatial filters are shared across Passes or owned per Pass."""
+
+    def forward_with_pass_trajectory(self, inputs: torch.Tensor) -> PassTrajectory:
+        """Return entry features, per-Pass states, early-exit logits, and final logits."""
+
+    def forward_with_pass_override(
+        self,
+        inputs: torch.Tensor,
+        *,
+        passes: int,
+        residual_multiplier: float,
+        pass_index_mode: PassIndexMode = "clamp_last",
+    ) -> torch.Tensor:
+        """Return final logits for a test-time Pass count without cloning intermediates."""
 
 
 class Backbone(nn.Module):
@@ -87,7 +131,14 @@ class ConvNeXtV2BlockBase(nn.Module):
         self.grn = GlobalResponseNorm(4 * width)
         self.pwconv2 = nn.Linear(4 * width, width)
 
-    def _spatial_conv(self, inputs: torch.Tensor, pass_index: int) -> torch.Tensor:
+    def _spatial_conv(
+        self,
+        inputs: torch.Tensor,
+        pass_index: int,
+        *,
+        pass_index_mode: PassIndexMode | None = None,
+        total_passes: int | None = None,
+    ) -> torch.Tensor:
         raise NotImplementedError
 
     def forward(
@@ -96,8 +147,15 @@ class ConvNeXtV2BlockBase(nn.Module):
         *,
         pass_index: int = 0,
         residual_multiplier: float = 1.0,
+        pass_index_mode: PassIndexMode | None = None,
+        total_passes: int | None = None,
     ) -> torch.Tensor:
-        outputs = self._spatial_conv(inputs, pass_index)
+        outputs = self._spatial_conv(
+            inputs,
+            pass_index,
+            pass_index_mode=pass_index_mode,
+            total_passes=total_passes,
+        )
         outputs = outputs.permute(0, 2, 3, 1)
         outputs = self.norm(outputs)
         outputs = self.pwconv1(outputs)
@@ -120,7 +178,14 @@ class ConvNeXtV2Block(ConvNeXtV2BlockBase):
         padding = kernel_size // 2
         self.dwconv = nn.Conv2d(width, width, kernel_size, padding=padding, groups=width)
 
-    def _spatial_conv(self, inputs: torch.Tensor, pass_index: int) -> torch.Tensor:
+    def _spatial_conv(
+        self,
+        inputs: torch.Tensor,
+        pass_index: int,
+        *,
+        pass_index_mode: PassIndexMode | None = None,
+        total_passes: int | None = None,
+    ) -> torch.Tensor:
         result: torch.Tensor = self.dwconv(inputs)
         return result
 
@@ -140,12 +205,34 @@ class SpatialUntiedBlock(ConvNeXtV2BlockBase):
             ]
         )
 
-    def _spatial_conv(self, inputs: torch.Tensor, pass_index: int) -> torch.Tensor:
-        if not 0 <= pass_index < len(self.dwconvs):
-            raise ValueError(
-                f"pass_index must be in [0, {len(self.dwconvs) - 1}], got {pass_index}"
-            )
-        result: torch.Tensor = self.dwconvs[pass_index](inputs)
+    def _spatial_conv(
+        self,
+        inputs: torch.Tensor,
+        pass_index: int,
+        *,
+        pass_index_mode: PassIndexMode | None = None,
+        total_passes: int | None = None,
+    ) -> torch.Tensor:
+        num_filters = len(self.dwconvs)
+        if pass_index < 0:
+            raise ValueError(f"pass_index must be in [0, {num_filters - 1}], got {pass_index}")
+        if pass_index_mode is None:
+            if pass_index >= num_filters:
+                raise ValueError(f"pass_index must be in [0, {num_filters - 1}], got {pass_index}")
+            effective_index = pass_index
+        elif pass_index_mode == "clamp_last":
+            effective_index = min(pass_index, num_filters - 1)
+        elif pass_index_mode == "piecewise_horizon":
+            if total_passes is None or total_passes < 1:
+                raise ValueError(
+                    f"total_passes must be positive for piecewise_horizon, got {total_passes!r}"
+                )
+            if pass_index >= total_passes:
+                raise ValueError(f"pass_index must be in [0, {total_passes - 1}], got {pass_index}")
+            effective_index = min((pass_index * num_filters) // total_passes, num_filters - 1)
+        else:
+            raise ValueError(f"unsupported pass_index_mode: {pass_index_mode!r}")
+        result: torch.Tensor = self.dwconvs[effective_index](inputs)
         return result
 
 
@@ -175,14 +262,31 @@ class RepeatedStage(nn.Module):
         inputs: torch.Tensor,
         *,
         on_pass: PassObserver | None = None,
+        passes_override: int | None = None,
+        residual_multiplier_override: float | None = None,
+        pass_index_mode: PassIndexMode | None = None,
     ) -> torch.Tensor:
+        effective_passes = self.passes if passes_override is None else passes_override
+        if effective_passes < 1:
+            raise ValueError(f"passes must be positive, got {effective_passes}")
+        effective_multiplier = (
+            self.residual_multiplier
+            if residual_multiplier_override is None
+            else residual_multiplier_override
+        )
+        if not math.isfinite(effective_multiplier) or effective_multiplier <= 0.0:
+            raise ValueError(
+                f"residual_multiplier must be finite and positive, got {effective_multiplier!r}"
+            )
         outputs = inputs
-        for pass_index in range(self.passes):
+        for pass_index in range(effective_passes):
             for block in self.blocks:
                 outputs = block(
                     outputs,
                     pass_index=pass_index,
-                    residual_multiplier=self.residual_multiplier,
+                    residual_multiplier=effective_multiplier,
+                    pass_index_mode=pass_index_mode,
+                    total_passes=effective_passes,
                 )
             if on_pass is not None:
                 on_pass(pass_index, outputs.detach().clone())
@@ -254,6 +358,80 @@ class ConvNeXtV2Backbone(Backbone):
             if module.bias is not None:
                 nn.init.zeros_(module.bias)
 
+    def _stage3(self) -> RepeatedStage:
+        stage3 = self.stages[2]
+        assert isinstance(stage3, RepeatedStage)
+        return stage3
+
+    def _forward_to_stage3(self, inputs: torch.Tensor) -> torch.Tensor:
+        x = self.stem(inputs)
+        x = self.stages[0](x)
+        x = self.transitions[0](x)
+        x = self.stages[1](x)
+        out: torch.Tensor = self.transitions[1](x)
+        return out
+
+    def _classify_features(self, features: torch.Tensor) -> torch.Tensor:
+        pooled = self.pool(features).flatten(1)
+        normalized = self.head_norm(pooled)
+        logits: torch.Tensor = self.head(normalized)
+        return logits
+
+    @property
+    def repeated_passes(self) -> int:
+        """Number of configured Passes in Stage 3."""
+        return self._stage3().passes
+
+    @property
+    def repeated_residual_multiplier(self) -> float:
+        """Residual multiplier applied to each Block in Stage 3."""
+        return self._stage3().residual_multiplier
+
+    @property
+    def repeated_pass_filter_policy(self) -> PassFilterPolicy:
+        """Whether Stage 3 shares spatial filters across Passes or owns one per Pass."""
+        return "per_pass" if self.stage_specs[2].spatial_untied else "shared"
+
+    def forward_with_pass_trajectory(self, inputs: torch.Tensor) -> PassTrajectory:
+        """Return Stage 3 entry state, per-Pass states, early-exit logits, and final logits."""
+        stage3 = self._stage3()
+        stage3_input = self._forward_to_stage3(inputs)
+        pass_outputs: list[torch.Tensor] = []
+
+        def _record(_pass_index: int, tensor: torch.Tensor) -> None:
+            pass_outputs.append(tensor)
+
+        final_features = stage3(stage3_input, on_pass=_record)
+        early_exit_logits = tuple(
+            self._classify_features(features) for features in pass_outputs[:-1]
+        ) + (self._classify_features(final_features),)
+        return PassTrajectory(
+            entry_features=stage3_input.detach().clone(),
+            pass_outputs=tuple(pass_outputs),
+            early_exit_logits=early_exit_logits,
+            final_logits=early_exit_logits[-1],
+        )
+
+    def forward_with_pass_override(
+        self,
+        inputs: torch.Tensor,
+        *,
+        passes: int,
+        residual_multiplier: float,
+        pass_index_mode: PassIndexMode = "clamp_last",
+    ) -> torch.Tensor:
+        """Evaluate Stage 3 at a test-time Pass count without cloning intermediate states."""
+        stage3 = self._stage3()
+        stage3_input = self._forward_to_stage3(inputs)
+        final_features = stage3(
+            stage3_input,
+            on_pass=None,
+            passes_override=passes,
+            residual_multiplier_override=residual_multiplier,
+            pass_index_mode=pass_index_mode,
+        )
+        return self._classify_features(final_features)
+
     def forward(
         self,
         inputs: torch.Tensor,
@@ -261,16 +439,9 @@ class ConvNeXtV2Backbone(Backbone):
         on_pass: PassObserver | None = None,
     ) -> torch.Tensor:
         """Compute classification logits and optionally observe Stage 3 Passes."""
-        x = self.stem(inputs)
-        x = self.stages[0](x)
-        x = self.transitions[0](x)
-        x = self.stages[1](x)
-        x = self.transitions[1](x)
+        x = self._forward_to_stage3(inputs)
         x = self.stages[2](x, on_pass=on_pass)
-        x = self.pool(x).flatten(1)
-        x = self.head_norm(x)
-        logits: torch.Tensor = self.head(x)
-        return logits
+        return self._classify_features(x)
 
     def estimate_flops(self, image_size: int) -> int:
         """Compute exact conv and linear forward FLOPs (2 * MACs) for a square input."""

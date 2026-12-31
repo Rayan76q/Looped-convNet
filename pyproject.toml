@@ -23,6 +23,7 @@ dev = [
 looped-run = "looped_convnext.cli:main"
 looped-colab = "looped_convnext.colab_cli:main"
 looped-shard = "looped_convnext.shard_cli:main"
+looped-probe = "looped_convnext.probe_cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

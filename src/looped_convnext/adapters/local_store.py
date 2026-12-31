@@ -33,12 +33,13 @@ def _read_json_object(path: Path, *, label: str) -> dict[str, Any]:
 
 
 class LocalArtifactStore:
-    """Persist per-Run JSON metrics and checkpoints under a local or Drive root."""
+    """Persist per-Run JSON metrics, checkpoints, reports, and Probes locally or on Drive."""
 
     def __init__(self, root: Path) -> None:
         self.root = Path(root)
         self.metrics_dir = self.root / "metrics"
         self.checkpoints_dir = self.root / "checkpoints"
+        self.probes_dir = self.root / "probes"
 
     def metrics_path(self, run_id: str) -> Path:
         return self.metrics_dir / f"{run_id}.json"
@@ -49,6 +50,10 @@ class LocalArtifactStore:
     def report_path(self, name: str) -> Path:
         safe_name = validate_safe_artifact_id(name, label="report name")
         return self.root / f"{safe_name}.json"
+
+    def probe_path(self, probe_id: str) -> Path:
+        safe_id = validate_safe_artifact_id(probe_id, label="probe_id")
+        return self.probes_dir / f"{safe_id}.json"
 
     def save_metrics(self, run_id: str, payload: dict[str, Any]) -> None:
         _write_json_atomic(self.metrics_path(run_id), payload)
@@ -86,3 +91,9 @@ class LocalArtifactStore:
 
     def load_report(self, name: str) -> dict[str, Any]:
         return _read_json_object(self.report_path(name), label=f"report {name!r}")
+
+    def save_probe(self, probe_id: str, payload: dict[str, Any]) -> None:
+        _write_json_atomic(self.probe_path(probe_id), payload)
+
+    def load_probe(self, probe_id: str) -> dict[str, Any]:
+        return _read_json_object(self.probe_path(probe_id), label=f"probe {probe_id!r}")
