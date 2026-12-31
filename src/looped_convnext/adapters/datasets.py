@@ -3,15 +3,13 @@
 from __future__ import annotations
 
 import hashlib
-import os
 import pickle
 import tarfile
-import tempfile
 import urllib.request
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, BinaryIO, Final
 
 import numpy as np
 import torch
@@ -19,6 +17,7 @@ import torch.nn.functional as F
 from numpy.typing import NDArray
 from torch.utils.data import Dataset
 
+from looped_convnext.adapters._atomic import atomic_write
 from looped_convnext.adapters.stratified import (
     nested_stratified_indices,
     stratified_train_val_split,
@@ -27,7 +26,6 @@ from looped_convnext.types import VALID_RUN_MODES, DatasetSplitBundle, RunMode
 
 PATHMNIST_IMAGE_SIZE: Final[int] = 64
 PATHMNIST_NUM_CLASSES: Final[int] = 9
-PATHMNIST_SAMPLE_SIZES: Final[tuple[int, ...]] = (450, 2250, 9000, 89996)
 PATHMNIST_MEAN: Final[tuple[float, float, float]] = (0.5, 0.5, 0.5)
 PATHMNIST_STD: Final[tuple[float, float, float]] = (0.5, 0.5, 0.5)
 PATHMNIST_URL: Final[str] = "https://zenodo.org/records/10519652/files/pathmnist_64.npz?download=1"
@@ -35,19 +33,29 @@ PATHMNIST_URL: Final[str] = "https://zenodo.org/records/10519652/files/pathmnist
 CIFAR10_IMAGE_SIZE: Final[int] = 32
 CIFAR10_NUM_CLASSES: Final[int] = 10
 CIFAR10_DEFAULT_VAL_SIZE: Final[int] = 5000
-CIFAR10_SAMPLE_SIZES: Final[tuple[int, ...]] = (500, 45000)
 CIFAR10_MEAN: Final[tuple[float, float, float]] = (0.4914, 0.4822, 0.4465)
 CIFAR10_STD: Final[tuple[float, float, float]] = (0.2470, 0.2435, 0.2616)
 CIFAR10_URL: Final[str] = "https://www.cs.toronto.edu/~kriz/cifar-10-python.tar.gz"
 
+_DOWNLOAD_TIMEOUT_SECONDS: Final[float] = 60.0
+
 ImageTransform = Callable[[torch.Tensor, torch.Generator], torch.Tensor]
 
 
-@dataclass(frozen=True)
+@dataclass
 class _SplitArrays:
     images: NDArray[np.uint8]
     labels: NDArray[np.int64]
     source_ids: tuple[str, ...]
+    _fingerprints: tuple[bytes, ...] | None = field(default=None, init=False, repr=False)
+
+    def fingerprints(self) -> tuple[bytes, ...]:
+        if self._fingerprints is None:
+            self._fingerprints = tuple(
+                hashlib.blake2b(self.images[idx].tobytes(), digest_size=16).digest()
+                for idx in range(int(self.images.shape[0]))
+            )
+        return self._fingerprints
 
 
 def pathmnist_train_transform(image: torch.Tensor, generator: torch.Generator) -> torch.Tensor:
@@ -76,23 +84,15 @@ def cifar10_train_transform(image: torch.Tensor, generator: torch.Generator) -> 
 
 
 def _download_atomic(url: str, destination: Path) -> None:
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=destination.parent, prefix=f".{destination.name}.")
-    tmp_path = Path(tmp_name)
-    try:
-        with urllib.request.urlopen(url) as response, os.fdopen(fd, "wb") as handle:
+    def _stream(handle: BinaryIO) -> None:
+        with urllib.request.urlopen(url, timeout=_DOWNLOAD_TIMEOUT_SECONDS) as response:
             while True:
                 chunk = response.read(1 << 20)
                 if not chunk:
                     break
                 handle.write(chunk)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, destination)
-    except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink()
-        raise
+
+    atomic_write(destination, _stream)
 
 
 def _safe_extract_tar_gz(archive_path: Path, destination: Path) -> None:
@@ -148,57 +148,62 @@ def _validate_images_and_labels(
 
 
 class ImageSplitDataset(Dataset[tuple[torch.Tensor, int]]):
-    """Dataset wrapping unaugmented NHWC uint8 images with optional train transform."""
+    """Zero-copy view over a cached NHWC uint8 image pool with optional train transform."""
 
     def __init__(
         self,
-        images: NDArray[np.uint8],
-        labels: NDArray[np.int64],
-        source_ids: tuple[str, ...],
+        split: _SplitArrays,
         *,
+        indices: NDArray[np.int64] | None = None,
         mean: tuple[float, float, float],
         std: tuple[float, float, float],
         transform: ImageTransform | None = None,
         generator: torch.Generator | None = None,
     ) -> None:
-        self._images = images
-        self._labels = labels
-        self._source_ids = source_ids
+        self._split = split
+        self._indices = indices
         self._mean = torch.tensor(mean, dtype=torch.float32).view(3, 1, 1)
         self._std = torch.tensor(std, dtype=torch.float32).view(3, 1, 1)
         self._transform = transform
         self._generator = generator if generator is not None else torch.Generator()
 
     def __len__(self) -> int:
-        return int(self._labels.size)
+        if self._indices is not None:
+            return int(self._indices.size)
+        return int(self._split.labels.size)
 
     def __getitem__(self, index: int) -> tuple[torch.Tensor, int]:
-        tensor = torch.from_numpy(self._images[index].copy()).permute(2, 0, 1).float() / 255.0
+        pool_idx = int(self._indices[index]) if self._indices is not None else index
+        tensor = torch.from_numpy(self._split.images[pool_idx].copy()).permute(2, 0, 1).float()
+        tensor = tensor / 255.0
         if self._transform is not None:
             tensor = self._transform(tensor, self._generator)
         normalized = (tensor - self._mean) / self._std
-        return normalized, int(self._labels[index])
+        return normalized, int(self._split.labels[pool_idx])
 
     def labels_array(self) -> NDArray[np.int64]:
         """Return a copy of the split labels for data auditing."""
-        return self._labels.copy()
+        if self._indices is not None:
+            return self._split.labels[self._indices].copy()
+        return self._split.labels.copy()
 
     def source_ids_tuple(self) -> tuple[str, ...]:
-        """Return source sample identifiers for disjointness auditing."""
-        return self._source_ids
+        """Return ordered source identifiers for disjointness auditing."""
+        if self._indices is not None:
+            return tuple(self._split.source_ids[int(idx)] for idx in self._indices)
+        return self._split.source_ids
 
-    def image_fingerprints(self) -> frozenset[bytes]:
-        """Return blake2b digests of unaugmented raw image bytes."""
-        return frozenset(
-            hashlib.blake2b(self._images[idx].tobytes(), digest_size=16).digest()
-            for idx in range(int(self._images.shape[0]))
-        )
+    def ordered_fingerprints(self) -> tuple[bytes, ...]:
+        """Return ordered blake2b digests of unaugmented raw image bytes."""
+        pool_fps = self._split.fingerprints()
+        if self._indices is not None:
+            return tuple(pool_fps[int(idx)] for idx in self._indices)
+        return pool_fps
 
 
 class RealImageDatasetAdapter:
     """Base adapter providing nested stratified Sample Size splits and lazy test loading."""
 
-    _dataset_name: str
     _image_size: int
     _num_classes: int
     _mean: tuple[float, float, float]
@@ -211,11 +216,6 @@ class RealImageDatasetAdapter:
         self._train_split: _SplitArrays | None = None
         self._val_split: _SplitArrays | None = None
         self._test_split: _SplitArrays | None = None
-
-    @property
-    def dataset_name(self) -> str:
-        """Canonical dataset identifier."""
-        return self._dataset_name
 
     @property
     def image_size(self) -> int:
@@ -265,21 +265,17 @@ class RealImageDatasetAdapter:
             sample_size=sample_size,
             seed=seed,
         )
-        train_ids = tuple(train_pool.source_ids[int(idx)] for idx in selected)
         train_gen = torch.Generator().manual_seed(seed * 1009 + 17)
         train_ds = ImageSplitDataset(
-            train_pool.images[selected],
-            train_pool.labels[selected],
-            train_ids,
+            train_pool,
+            indices=selected,
             mean=self._mean,
             std=self._std,
             transform=self._train_transform,
             generator=train_gen,
         )
         val_ds = ImageSplitDataset(
-            val_pool.images,
-            val_pool.labels,
-            val_pool.source_ids,
+            val_pool,
             mean=self._mean,
             std=self._std,
             transform=None,
@@ -288,9 +284,7 @@ class RealImageDatasetAdapter:
         if mode == "sweep":
             test_pool = self._ensure_test()
             test_ds = ImageSplitDataset(
-                test_pool.images,
-                test_pool.labels,
-                test_pool.source_ids,
+                test_pool,
                 mean=self._mean,
                 std=self._std,
                 transform=None,
@@ -302,21 +296,18 @@ class RealImageDatasetAdapter:
             num_classes=self._num_classes,
             image_size=self._image_size,
             train_indices=tuple(int(idx) for idx in selected),
+            train_pool_size=int(train_pool.labels.size),
         )
 
 
 class PathMNISTAdapter(RealImageDatasetAdapter):
     """MedMNIST v2 PathMNIST 64x64 adapter with dihedral D4 training augmentation."""
 
-    _dataset_name = "pathmnist"
     _image_size = PATHMNIST_IMAGE_SIZE
     _num_classes = PATHMNIST_NUM_CLASSES
     _mean = PATHMNIST_MEAN
     _std = PATHMNIST_STD
     _train_transform = staticmethod(pathmnist_train_transform)
-
-    def __init__(self, root: Path | str, *, download: bool = False) -> None:
-        super().__init__(root, download=download)
 
     def _archive_path(self) -> Path:
         return self.root / "pathmnist_64.npz"
@@ -373,7 +364,6 @@ class PathMNISTAdapter(RealImageDatasetAdapter):
 class CIFAR10Adapter(RealImageDatasetAdapter):
     """CIFAR-10 adapter with stratified train/val split and H-flip plus crop augmentation."""
 
-    _dataset_name = "cifar10"
     _image_size = CIFAR10_IMAGE_SIZE
     _num_classes = CIFAR10_NUM_CLASSES
     _mean = CIFAR10_MEAN
@@ -397,9 +387,11 @@ class CIFAR10Adapter(RealImageDatasetAdapter):
     def _batch_dir(self) -> Path:
         return self.root / "cifar-10-batches-py"
 
-    def _ensure_batch_dir(self) -> Path:
+    def _ensure_batch_dir(self, *, include_test: bool = False) -> Path:
         batch_dir = self._batch_dir()
         required = [batch_dir / f"data_batch_{i}" for i in range(1, 6)]
+        if include_test:
+            required.append(batch_dir / "test_batch")
         if not all(path.is_file() for path in required):
             if not self.download:
                 raise FileNotFoundError(
@@ -428,7 +420,7 @@ class CIFAR10Adapter(RealImageDatasetAdapter):
         )
 
     def _load_train_val(self) -> tuple[_SplitArrays, _SplitArrays]:
-        batch_dir = self._ensure_batch_dir()
+        batch_dir = self._ensure_batch_dir(include_test=False)
         image_parts: list[NDArray[np.uint8]] = []
         label_parts: list[NDArray[np.int64]] = []
         for batch_index in range(1, 6):
@@ -453,7 +445,7 @@ class CIFAR10Adapter(RealImageDatasetAdapter):
         )
 
     def _load_test(self) -> _SplitArrays:
-        batch_dir = self._ensure_batch_dir()
+        batch_dir = self._ensure_batch_dir(include_test=True)
         test_path = batch_dir / "test_batch"
         if not test_path.is_file():
             raise FileNotFoundError(f"CIFAR-10 test_batch not found at {test_path}")

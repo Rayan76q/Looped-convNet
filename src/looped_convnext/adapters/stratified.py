@@ -38,7 +38,7 @@ def nested_stratified_indices(
         permuted_pools.append(cls_indices)
         counts.append(int(cls_indices.size))
 
-    quotas = [0] * num_classes
+    selected_counts = [0] * num_classes
     waiting: list[tuple[int, int, int]] = [
         (1, int(tie_ranks[pos]), pos) for pos in range(num_classes) if counts[pos] > 0
     ]
@@ -46,19 +46,19 @@ def nested_stratified_indices(
     ready: list[tuple[float, int, int]] = []
     selected = np.empty(sample_size, dtype=np.int64)
 
-    for step in range(1, sample_size + 1):
-        while waiting and waiting[0][0] <= step:
+    for draw in range(1, sample_size + 1):
+        while waiting and waiting[0][0] <= draw:
             _, rank, pos = heapq.heappop(waiting)
-            deadline = (quotas[pos] + 1) / counts[pos]
+            deadline = (selected_counts[pos] + 1) / counts[pos]
             heapq.heappush(ready, (deadline, rank, pos))
         _, rank, pos = heapq.heappop(ready)
-        taken = quotas[pos]
-        selected[step - 1] = permuted_pools[pos][taken]
+        taken = selected_counts[pos]
+        selected[draw - 1] = permuted_pools[pos][taken]
         taken += 1
-        quotas[pos] = taken
+        selected_counts[pos] = taken
         if taken < counts[pos]:
-            release_step = (taken * total) // counts[pos] + 1
-            heapq.heappush(waiting, (release_step, rank, pos))
+            release_draw = (taken * total) // counts[pos] + 1
+            heapq.heappush(waiting, (release_draw, rank, pos))
 
     return selected
 

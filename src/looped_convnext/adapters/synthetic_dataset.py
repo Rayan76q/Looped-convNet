@@ -89,4 +89,5 @@ class SyntheticDatasetAdapter:
             num_classes=self.num_classes,
             image_size=self.image_size,
             train_indices=tuple(int(idx) for idx in selected),
+            train_pool_size=self.train_pool_size,
         )

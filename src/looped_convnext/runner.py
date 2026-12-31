@@ -6,7 +6,7 @@ import copy
 import math
 import random
 import time
-from collections.abc import Iterator, Sized
+from collections.abc import Iterator
 from contextlib import nullcontext
 from typing import Any
 
@@ -26,6 +26,7 @@ from looped_convnext.types import (
     ResolvedPrecision,
     RunConfig,
     RunResult,
+    dataset_len,
 )
 
 _NO_DECAY_LEAF_NAMES: frozenset[str] = frozenset({"bias", "gamma", "beta"})
@@ -133,19 +134,13 @@ def _autocast_context(device: torch.device, precision: ResolvedPrecision) -> Any
     return nullcontext()
 
 
-def _dataset_len(dataset: Dataset[Any]) -> int:
-    if not isinstance(dataset, Sized):
-        raise TypeError("dataset must implement __len__")
-    return len(dataset)
-
-
 def _infinite_batches(
     dataset: Dataset[Any],
     *,
     batch_size: int,
     seed: int,
 ) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
-    effective_batch = min(batch_size, _dataset_len(dataset))
+    effective_batch = min(batch_size, dataset_len(dataset))
     if effective_batch <= 0:
         raise ValueError("training dataset must be non-empty")
     generator = torch.Generator().manual_seed(seed)
@@ -178,7 +173,7 @@ def _evaluate(
     model.eval()
     loader: DataLoader[Any] = DataLoader(
         dataset,
-        batch_size=min(batch_size, _dataset_len(dataset)),
+        batch_size=min(batch_size, dataset_len(dataset)),
         shuffle=False,
     )
     criterion = nn.CrossEntropyLoss(reduction="sum")

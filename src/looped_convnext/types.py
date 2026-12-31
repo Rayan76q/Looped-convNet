@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Sized
 from dataclasses import asdict, dataclass
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, runtime_checkable
 
+import numpy as np
+from numpy.typing import NDArray
 from torch.utils.data import Dataset
 
 PrecisionMode = Literal["auto", "fp32", "fp16", "bf16"]
@@ -102,6 +105,30 @@ class RunConfig:
         return asdict(self)
 
 
+def dataset_len(dataset: Dataset[Any]) -> int:
+    """Return length of a sized PyTorch Dataset."""
+    if not isinstance(dataset, Sized):
+        raise TypeError("dataset must implement __len__")
+    return len(dataset)
+
+
+@runtime_checkable
+class AuditableSplit(Protocol):
+    """Optional audit interface exposing unaugmented split metadata."""
+
+    def __len__(self) -> int:
+        """Return number of samples in this split."""
+
+    def labels_array(self) -> NDArray[np.int64]:
+        """Return a copy of the split labels."""
+
+    def source_ids_tuple(self) -> tuple[str, ...]:
+        """Return ordered source identifiers for samples in this split."""
+
+    def ordered_fingerprints(self) -> tuple[bytes, ...]:
+        """Return ordered content digests of unaugmented split samples."""
+
+
 @dataclass(frozen=True)
 class DatasetSplitBundle:
     """Dataset splits supplied to the Experiment Runner seam."""
@@ -112,6 +139,7 @@ class DatasetSplitBundle:
     num_classes: int
     image_size: int
     train_indices: tuple[int, ...] | None = None
+    train_pool_size: int | None = None
 
 
 class DatasetAdapter(Protocol):
