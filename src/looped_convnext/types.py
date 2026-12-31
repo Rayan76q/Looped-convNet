@@ -1,0 +1,167 @@
+"""Shared types and seam protocols for Looped-convNet."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from typing import Any, Literal, Protocol
+
+from torch.utils.data import Dataset
+
+PrecisionMode = Literal["auto", "fp32", "fp16", "bf16"]
+ResolvedPrecision = Literal["fp32", "fp16", "bf16"]
+RunMode = Literal["pilot", "sweep"]
+
+_VALID_MODES: frozenset[str] = frozenset({"pilot", "sweep"})
+_VALID_PRECISIONS: frozenset[str] = frozenset({"auto", "fp32", "fp16", "bf16"})
+
+
+@dataclass(frozen=True)
+class PrecisionPolicy:
+    """Resolved mixed-precision configuration for a Run."""
+
+    resolved_precision: ResolvedPrecision
+    use_grad_scaler: bool
+
+
+@dataclass(frozen=True)
+class RunConfig:
+    """Configuration uniquely defining one training and evaluation Run."""
+
+    dataset: str
+    arm: str
+    sample_size: int
+    seed: int
+    steps: int
+    batch_size: int
+    image_size: int
+    num_classes: int
+    lr: float = 1e-3
+    weight_decay: float = 0.05
+    warmup_steps: int = 0
+    ema_decay: float = 0.999
+    drop_path_rate: float = 0.0
+    mode: RunMode = "sweep"
+    precision: PrecisionMode = "auto"
+    device: str = "cpu"
+
+    def __post_init__(self) -> None:
+        if not self.dataset:
+            raise ValueError("dataset must be non-empty")
+        if not self.arm:
+            raise ValueError("arm must be non-empty")
+        if self.sample_size <= 0:
+            raise ValueError(f"sample_size must be positive, got {self.sample_size}")
+        if self.steps <= 0:
+            raise ValueError(f"steps must be positive, got {self.steps}")
+        if self.batch_size <= 0:
+            raise ValueError(f"batch_size must be positive, got {self.batch_size}")
+        if self.image_size < 4 or self.image_size % 4 != 0:
+            raise ValueError(f"image_size must be a multiple of 4 >= 4, got {self.image_size}")
+        if self.num_classes < 2:
+            raise ValueError(f"num_classes must be >= 2, got {self.num_classes}")
+        if self.lr <= 0.0:
+            raise ValueError(f"lr must be positive, got {self.lr}")
+        if self.weight_decay < 0.0:
+            raise ValueError(f"weight_decay must be non-negative, got {self.weight_decay}")
+        if not 0 <= self.warmup_steps <= self.steps:
+            raise ValueError(
+                f"warmup_steps must be in [0, steps], got {self.warmup_steps} "
+                f"for steps={self.steps}"
+            )
+        if not 0.0 <= self.ema_decay < 1.0:
+            raise ValueError(f"ema_decay must be in [0, 1), got {self.ema_decay}")
+        if not 0.0 <= self.drop_path_rate < 1.0:
+            raise ValueError(f"drop_path_rate must be in [0, 1), got {self.drop_path_rate}")
+        if self.mode not in _VALID_MODES:
+            raise ValueError(f"mode must be 'pilot' or 'sweep', got {self.mode!r}")
+        if self.precision not in _VALID_PRECISIONS:
+            raise ValueError(f"unsupported precision mode: {self.precision!r}")
+
+    @property
+    def run_id(self) -> str:
+        """Deterministic identifier for this Run across Shards."""
+        return f"{self.dataset}__{self.arm}__n{self.sample_size}__s{self.seed}"
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this config into JSON-compatible primitives."""
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class DatasetSplitBundle:
+    """Dataset splits supplied to the Experiment Runner seam."""
+
+    train: Dataset[Any]
+    val: Dataset[Any]
+    test: Dataset[Any] | None
+    num_classes: int
+    image_size: int
+
+
+class DatasetAdapter(Protocol):
+    """Adapter interface producing stratified dataset splits for one Run."""
+
+    def load_splits(
+        self,
+        *,
+        sample_size: int,
+        seed: int,
+        mode: RunMode,
+    ) -> DatasetSplitBundle:
+        """Return train, validation, and optional test splits."""
+
+
+@dataclass(frozen=True)
+class RunResult:
+    """Structured outcome persisted by the Experiment Runner."""
+
+    run_id: str
+    dataset: str
+    arm: str
+    sample_size: int
+    seed: int
+    mode: RunMode
+    steps_completed: int
+    param_count: int
+    flops_per_image: int
+    resolved_precision: ResolvedPrecision
+    use_grad_scaler: bool
+    final_train_loss: float
+    val_loss: float
+    val_acc: float
+    ema_val_loss: float
+    ema_val_acc: float
+    test_loss: float | None
+    test_acc: float | None
+    ema_test_loss: float | None
+    ema_test_acc: float | None
+    wall_seconds: float
+    config: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this result to a JSON-compatible dictionary."""
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> RunResult:
+        """Reconstruct a RunResult from a persisted metrics dictionary."""
+        return cls(**data)
+
+
+class ArtifactStore(Protocol):
+    """Adapter interface for persisting Run metrics and checkpoints."""
+
+    def save_metrics(self, run_id: str, payload: dict[str, Any]) -> None:
+        """Persist lightweight JSON metrics for a Run."""
+
+    def load_metrics(self, run_id: str) -> dict[str, Any]:
+        """Load persisted JSON metrics for a Run."""
+
+    def has_metrics(self, run_id: str) -> bool:
+        """Return True if completed metrics already exist for a Run."""
+
+    def save_checkpoint(self, run_id: str, payload: dict[str, Any]) -> None:
+        """Persist a model and EMA checkpoint for a Run."""
+
+    def load_checkpoint(self, run_id: str) -> dict[str, Any]:
+        """Load a persisted checkpoint for a Run."""
