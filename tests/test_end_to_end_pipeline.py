@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import json
 import re
+import shlex
 import shutil
 from collections.abc import Sequence
 from pathlib import Path
@@ -296,6 +297,97 @@ def test_stubbed_end_to_end_launch_probe_fetch_and_merge_pipeline(
         )
     assert Path(report["generated_files"]["analysis_report.md"]).is_file()
     assert Path(report["generated_files"]["analysis_summary.json"]).is_file()
+
+
+def test_smoke_test_and_pilot_presets_execute_without_test_split_access(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    drive = tmp_path / "simulated_drive"
+    adapter = SyntheticDatasetAdapter(
+        image_size=16, num_classes=4, train_pool_size=24, val_size=8, test_size=8
+    )
+    executor = SimulatedColabExecutor(drive, adapter)
+    tiny_args = [
+        "--dataset",
+        "synthetic",
+        "--extra-arg=--sample-sizes",
+        "--extra-arg=8",
+        "--extra-arg=--batch-size",
+        "--extra-arg=4",
+        "--extra-arg=--image-size",
+        "--extra-arg=16",
+        "--extra-arg=--num-classes",
+        "--extra-arg=4",
+    ]
+
+    assert colab_cli_main(["submit", "--preset", "smoke-test", *tiny_args], executor=executor) == 0
+    assert (
+        colab_cli_main(
+            ["submit", "--preset", "pilot", *tiny_args, "--extra-arg=--steps", "--extra-arg=1"],
+            executor=executor,
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    smoke_report = json.loads((drive / "smoke_test__pathmnist__s0.json").read_text())
+    assert smoke_report["total_runs"] == 1
+    pilot_report = json.loads((drive / "pilot_report__synthetic__s0.json").read_text())
+    assert set(pilot_report["recommended_lr_per_arm"]) == {
+        "Distinct",
+        "Looped",
+        "Looped-SpatialUntied",
+        "Narrow",
+        "Short",
+    }
+    metrics = [json.loads(path.read_text()) for path in (drive / "metrics").glob("*.json")]
+    assert metrics
+    assert all(m["test_acc"] is None and m["ema_test_acc"] is None for m in metrics)
+    assert list(drive.rglob("*.pt")) == []
+
+
+class RecordingColabExecutor:
+    """Stub CommandExecutor recording each command and reporting success."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, ...]] = []
+
+    def run(
+        self,
+        args: Sequence[str],
+        *,
+        input_text: str | None = None,
+        cwd: str | None = None,
+        stream_output: bool = False,
+    ) -> CommandResult:
+        self.calls.append(tuple(args))
+        return CommandResult(args=tuple(args), returncode=0)
+
+
+def test_every_readme_colab_command_runs_and_sweeps_forward_frozen_pilot_settings(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    text = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+    script = "\n".join(re.findall(r"```bash\n(.*?)```", text, flags=re.DOTALL))
+    commands = [
+        shlex.split(line, comments=True) for line in script.replace("\\\n", " ").splitlines()
+    ]
+    colab_commands = [argv[1:] for argv in commands if argv and argv[0] == "looped-colab"]
+    assert colab_commands
+
+    sweep_submits = 0
+    for argv in colab_commands:
+        executor = RecordingColabExecutor()
+        assert colab_cli_main(argv, executor=executor) == 0, argv
+        payload = json.loads(capsys.readouterr().out)
+        assert executor.calls
+        remote = payload.get("remote_command", [])
+        if "--mode" in remote and remote[remote.index("--mode") + 1] == "sweep":
+            sweep_submits += 1
+            assert "--lr-per-arm" in remote, argv
+            assert "--residual-scale" in remote, argv
+    assert sweep_submits >= 3
 
 
 def test_readme_covers_citations_presets_workflow_and_prose_standards() -> None:

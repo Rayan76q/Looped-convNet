@@ -382,9 +382,14 @@ def _render_remote_bootstrap_script(spec: ColabJobSpec) -> str:
             f"REPO_URL = {spec.repo_url!r}",
             f"GIT_REF = {spec.git_ref!r}",
             f"REPO_DIR = Path({spec.remote_repo_dir!r})",
+            f"DRIVE_MOUNT_PATH = Path({spec.drive_mount_path!r})",
             f"DRIVE_OUTPUT_DIR = Path({spec.drive_output_dir!r})",
             f"RUNNER_COMMAND = {remote_command!r}",
             "",
+            # `colab drivemount` exits 0 on failure; without this check, outputs would
+            # land on the ephemeral VM disk and vanish with the session.
+            "if not DRIVE_MOUNT_PATH.is_mount():",
+            "    raise SystemExit(f'Google Drive is not mounted at {DRIVE_MOUNT_PATH}')",
             "if not (REPO_DIR / '.git').exists():",
             "    subprocess.run(['git', 'clone', REPO_URL, str(REPO_DIR)], check=True)",
             "else:",

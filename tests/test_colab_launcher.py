@@ -22,8 +22,6 @@ from looped_convnext.colab_launcher import (
     ColabPresetName,
     build_preset_job_spec,
 )
-from looped_convnext.probe_cli import _build_parser as build_probe_parser
-from looped_convnext.shard_cli import _build_parser as build_shard_parser
 from looped_convnext.types import CommandResult
 
 
@@ -660,23 +658,68 @@ def test_fallback_notebook_matches_cli_runner_entrypoint() -> None:
 
 
 @pytest.mark.parametrize(
-    ("preset", "expected_session", "expected_kind", "expected_seeds", "expected_dataset"),
+    ("preset", "expected_session", "expected_seeds", "expected_command"),
     [
-        ("smoke-test", "lc-smoke-test-pathmnist-s0", "shard", [0], "pathmnist"),
-        ("pilot", "lc-pilot-pathmnist-s0", "shard", [0], "pathmnist"),
-        ("pathmnist-sweep-a", "lc-sweep-pathmnist-s0-1-2", "shard", [0, 1, 2], "pathmnist"),
-        ("pathmnist-sweep-b", "lc-sweep-pathmnist-s3-4", "shard", [3, 4], "pathmnist"),
-        ("cifar10-confirm", "lc-sweep-cifar10-s0-1-2-3-4", "shard", [0, 1, 2, 3, 4], "cifar10"),
-        ("probes", "lc-probes-pathmnist-s0-1-2-3-4", "probe", [0, 1, 2, 3, 4], "pathmnist"),
+        (
+            "smoke-test",
+            "lc-smoke-test-pathmnist-s0",
+            [0],
+            "python -m looped_convnext.shard_cli --dataset pathmnist --mode pilot --seeds 0 "
+            "--output-dir /content/drive/MyDrive/Looped-convNet/outputs --resume "
+            "--precision auto --device cuda --download --arms Distinct --sample-sizes 450 "
+            "--pilot-lrs 0.001 --pilot-residual-scales 1.0 --steps 20 "
+            "--checkpoint-retention none --report-name smoke_test__pathmnist__s0",
+        ),
+        (
+            "pilot",
+            "lc-pilot-pathmnist-s0",
+            [0],
+            "python -m looped_convnext.shard_cli --dataset pathmnist --mode pilot --seeds 0 "
+            "--output-dir /content/drive/MyDrive/Looped-convNet/outputs --resume "
+            "--precision auto --device cuda --download",
+        ),
+        (
+            "pathmnist-sweep-a",
+            "lc-sweep-pathmnist-s0-1-2",
+            [0, 1, 2],
+            "python -m looped_convnext.shard_cli --dataset pathmnist --mode sweep --seeds 0,1,2 "
+            "--output-dir /content/drive/MyDrive/Looped-convNet/outputs --resume "
+            "--precision auto --device cuda --download",
+        ),
+        (
+            "pathmnist-sweep-b",
+            "lc-sweep-pathmnist-s3-4",
+            [3, 4],
+            "python -m looped_convnext.shard_cli --dataset pathmnist --mode sweep --seeds 3,4 "
+            "--output-dir /content/drive/MyDrive/Looped-convNet/outputs --resume "
+            "--precision auto --device cuda --download",
+        ),
+        (
+            "cifar10-confirm",
+            "lc-sweep-cifar10-s0-1-2-3-4",
+            [0, 1, 2, 3, 4],
+            "python -m looped_convnext.shard_cli --dataset cifar10 --mode sweep "
+            "--seeds 0,1,2,3,4 "
+            "--output-dir /content/drive/MyDrive/Looped-convNet/outputs --resume "
+            "--precision auto --device cuda --download",
+        ),
+        (
+            "probes",
+            "lc-probes-pathmnist-s0-1-2-3-4",
+            [0, 1, 2, 3, 4],
+            "python -m looped_convnext.probe_cli --all-checkpoints --dataset pathmnist "
+            "--seeds 0,1,2,3,4 "
+            "--output-dir /content/drive/MyDrive/Looped-convNet/outputs --resume "
+            "--device cuda --download",
+        ),
     ],
 )
 def test_named_presets_default_t4_and_match_cli_and_notebook(
     capsys: pytest.CaptureFixture[str],
     preset: ColabPresetName,
     expected_session: str,
-    expected_kind: str,
     expected_seeds: list[int],
-    expected_dataset: str,
+    expected_command: str,
 ) -> None:
     assert preset in VALID_COLAB_PRESETS
 
@@ -690,14 +733,7 @@ def test_named_presets_default_t4_and_match_cli_and_notebook(
     assert cli_executor.calls[0].args == ("colab", "new", "-s", expected_session, "--gpu", "T4")
 
     remote_command = tuple(payload["remote_command"])
-    assert expected_dataset in remote_command
-    if expected_kind == "shard":
-        assert remote_command[:3] == ("python", "-m", "looped_convnext.shard_cli")
-        build_shard_parser().parse_args(list(remote_command[3:]))
-    else:
-        assert remote_command[:3] == ("python", "-m", "looped_convnext.probe_cli")
-        assert "--all-checkpoints" in remote_command
-        build_probe_parser().parse_args(list(remote_command[3:]))
+    assert remote_command == tuple(expected_command.split(" "))
 
     notebook_path = Path(__file__).resolve().parents[1] / "colab" / "runner.ipynb"
     notebook = json.loads(notebook_path.read_text(encoding="utf-8"))
@@ -752,3 +788,29 @@ def test_preset_overrides_extra_args_and_invalid_preset_rejection(
         colab_cli_main(["submit", "--preset", "bad-preset"], executor=bad_executor)
     assert exc_info.value.code == 2
     assert bad_executor.calls == []
+
+
+def test_bootstrap_aborts_before_any_work_when_drive_is_not_mounted(tmp_path: Path) -> None:
+    # `colab drivemount` exits 0 even when the mount fails, so the remote script must check.
+    drive = tmp_path / "drive"
+    output_dir = drive / "MyDrive" / "outputs"
+    repo_dir = tmp_path / "repo"
+    executor = FakeCommandExecutor()
+    ColabJobLauncher(executor).submit(
+        ColabJobSpec(
+            dataset="pathmnist",
+            drive_mount_path=str(drive),
+            drive_output_dir=str(output_dir),
+            remote_repo_dir=str(repo_dir),
+            repo_url=str(tmp_path / "missing-origin"),
+        )
+    )
+    bootstrap = executor.calls[2].input_text
+    assert bootstrap is not None
+
+    result = SubprocessCommandExecutor().run([sys.executable, "-c", bootstrap])
+
+    assert result.returncode == 1
+    assert "Google Drive is not mounted" in result.stderr
+    assert not output_dir.exists()
+    assert not repo_dir.exists()
