@@ -748,3 +748,19 @@ def test_cli_runs_synthetic_looped_with_residual_scale_one_over_r(tmp_path: Path
     assert metrics["param_count"] == 963_657
     assert metrics["flops_per_image"] == 1_971_982_848
     assert metrics["config"]["residual_scale"] == "1/R"
+
+
+def test_auto_precision_ignores_emulated_bf16_on_t4(monkeypatch: pytest.MonkeyPatch) -> None:
+    # On a T4, PyTorch reports bf16 as supported unless emulation is excluded,
+    # but cuDNN has no bf16 engine for the training convolutions there.
+    def t4_bf16_supported(including_emulation: bool = True) -> bool:
+        return including_emulation
+
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", t4_bf16_supported)
+
+    policy = resolve_precision_policy("auto", "cuda")
+
+    assert policy.resolved_precision == "fp16"
+    assert policy.use_grad_scaler is True
+    with pytest.raises(ValueError, match="native bf16"):
+        resolve_precision_policy("bf16", "cuda")

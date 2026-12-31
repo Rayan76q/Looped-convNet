@@ -814,3 +814,73 @@ def test_bootstrap_aborts_before_any_work_when_drive_is_not_mounted(tmp_path: Pa
     assert "Google Drive is not mounted" in result.stderr
     assert not output_dir.exists()
     assert not repo_dir.exists()
+
+
+def test_bootstrap_relays_runner_output_when_kernel_stdout_is_not_a_file_descriptor(
+    tmp_path: Path,
+) -> None:
+    # In a Colab kernel, output that a child process inherits never reaches `colab exec`.
+    drive = tmp_path / "drive"
+    repo_dir = tmp_path / "repo"
+    (repo_dir / ".git").mkdir(parents=True)
+    executor = FakeCommandExecutor()
+    ColabJobLauncher(executor).submit(
+        ColabJobSpec(
+            dataset="pathmnist",
+            drive_mount_path=str(drive),
+            drive_output_dir=str(drive / "outputs"),
+            remote_repo_dir=str(repo_dir),
+        )
+    )
+    bootstrap = executor.calls[2].input_text
+    assert bootstrap is not None
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stubs = {
+        "git": "#!/bin/sh\nexit 0\n",
+        "python": "#!/bin/sh\necho run finished\necho no conv engine >&2\nexit 7\n",
+    }
+    for name, body in stubs.items():
+        (bin_dir / name).write_text(body, encoding="utf-8")
+        (bin_dir / name).chmod(0o755)
+    module_dir = tmp_path / "modules"
+    module_dir.mkdir()
+    (module_dir / "pip.py").write_text("", encoding="utf-8")
+    kernel = "\n".join(
+        [
+            "import io, os, pathlib, sys",
+            f"os.environ['PATH'] = {str(bin_dir)!r} + os.pathsep + os.environ['PATH']",
+            f"os.environ['PYTHONPATH'] = {str(module_dir)!r}",
+            "pathlib.Path.is_mount = lambda self: True",
+            "real_stdout, sys.stdout = sys.stdout, io.StringIO()",
+            "try:",
+            f"    exec({bootstrap!r}, {{}})",
+            "    failure = 'none'",
+            "except Exception as exc:",
+            "    failure = f'{type(exc).__name__} {exc.returncode}'",
+            "real_stdout.write('KERNEL ' + sys.stdout.getvalue() + 'FAILURE ' + failure)",
+        ]
+    )
+
+    result = SubprocessCommandExecutor().run([sys.executable, "-c", kernel])
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "KERNEL run finished\nno conv engine\nFAILURE CalledProcessError 7"
+
+
+def test_relaying_executor_prints_child_output_through_python_stdout(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    executor = SubprocessCommandExecutor(relay_output=True)
+
+    result = executor.run(
+        ["sh", "-c", "echo step one; echo no conv engine >&2; exit 5"],
+        stream_output=True,
+    )
+
+    assert result.returncode == 5
+    assert result.stdout == "step one\nno conv engine\n"
+    assert capsys.readouterr().out == "step one\nno conv engine\n"
+    with pytest.raises(ValueError, match="input_text"):
+        executor.run(["cat"], input_text="unused", stream_output=True)

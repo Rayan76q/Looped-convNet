@@ -74,8 +74,11 @@ def resolve_precision_policy(
         raise ValueError(f"Precision {precision!r} is not supported on CPU")
 
     if device_type == "cuda":
+        # By default PyTorch counts emulated bf16, which cuDNN cannot convolve with on a T4.
         has_bf16 = (
-            torch.cuda.is_bf16_supported() if bf16_supported is None else bf16_supported
+            torch.cuda.is_bf16_supported(including_emulation=False)
+            if bf16_supported is None
+            else bf16_supported
         )
         if precision == "auto":
             if has_bf16:
