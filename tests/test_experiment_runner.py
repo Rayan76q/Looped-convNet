@@ -11,6 +11,7 @@ from looped_convnext import (
     VALID_RESIDUAL_SCALES,
     DatasetSplitBundle,
     LocalArtifactStore,
+    ResidualScaleMode,
     RunConfig,
     RunMode,
     RunResult,
@@ -515,16 +516,16 @@ def test_spatial_untied_shares_mlp_and_unties_depthwise_filters_per_pass() -> No
         for j in range(i + 1, 6):
             assert not torch.allclose(grad_tensors[i], grad_tensors[j], atol=1e-6)
 
-    baseline_passes: dict[int, torch.Tensor] = {}
+    unperturbed_passes: dict[int, torch.Tensor] = {}
     perturbed_passes: dict[int, torch.Tensor] = {}
     with torch.no_grad():
-        untied(inputs, on_pass=lambda idx, feat: baseline_passes.__setitem__(idx, feat))
+        untied(inputs, on_pass=lambda idx, feat: unperturbed_passes.__setitem__(idx, feat))
         untied_params["stages.2.blocks.0.dwconvs.3.weight"].add_(0.25)
         untied(inputs, on_pass=lambda idx, feat: perturbed_passes.__setitem__(idx, feat))
 
     for pass_index in (0, 1, 2):
-        assert torch.equal(perturbed_passes[pass_index], baseline_passes[pass_index])
-    assert not torch.equal(perturbed_passes[3], baseline_passes[3])
+        assert torch.equal(perturbed_passes[pass_index], unperturbed_passes[pass_index])
+    assert not torch.equal(perturbed_passes[3], unperturbed_passes[3])
 
 
 @pytest.mark.parametrize("arm", ["Looped", "Looped-SpatialUntied"])
@@ -656,7 +657,7 @@ def test_on_pass_observer_reports_stage3_passes_without_mutating_forward(
 def test_all_five_arms_run_two_steps_and_reload_checkpoint(
     tmp_path: Path,
     arm: str,
-    residual_scale: str,
+    residual_scale: ResidualScaleMode,
     expected_params: int,
     expected_flops: int,
 ) -> None:
@@ -673,7 +674,7 @@ def test_all_five_arms_run_two_steps_and_reload_checkpoint(
         warmup_steps=1,
         mode="sweep",
         precision="auto",
-        residual_scale=residual_scale,  # type: ignore[arg-type]
+        residual_scale=residual_scale,
         device="cpu",
     )
     adapter = SyntheticDatasetAdapter(

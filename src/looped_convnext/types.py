@@ -17,6 +17,13 @@ VALID_RUN_MODES: tuple[RunMode, ...] = ("pilot", "sweep")
 VALID_PRECISION_MODES: tuple[PrecisionMode, ...] = ("auto", "fp32", "fp16", "bf16")
 
 
+def validate_residual_scale(residual_scale: ResidualScaleMode) -> ResidualScaleMode:
+    """Validate and return a Residual Scale mode."""
+    if residual_scale not in VALID_RESIDUAL_SCALES:
+        raise ValueError(f"unsupported residual_scale: {residual_scale!r}")
+    return residual_scale
+
+
 @dataclass(frozen=True)
 class PrecisionPolicy:
     """Resolved mixed-precision configuration for a Run."""
@@ -76,8 +83,7 @@ class RunConfig:
             raise ValueError(f"mode must be 'pilot' or 'sweep', got {self.mode!r}")
         if self.precision not in VALID_PRECISION_MODES:
             raise ValueError(f"unsupported precision mode: {self.precision!r}")
-        if self.residual_scale not in VALID_RESIDUAL_SCALES:
-            raise ValueError(f"unsupported residual_scale: {self.residual_scale!r}")
+        validate_residual_scale(self.residual_scale)
 
     @property
     def effective_warmup_steps(self) -> int:

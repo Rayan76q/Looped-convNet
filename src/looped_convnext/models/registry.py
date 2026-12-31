@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final, Protocol
 
-from looped_convnext.models.convnext_v2 import Backbone, ConvNeXtV2Backbone
-from looped_convnext.types import VALID_RESIDUAL_SCALES, ResidualScaleMode
+from looped_convnext.models.convnext_v2 import Backbone, ConvNeXtV2Backbone, StageSpec
+from looped_convnext.types import ResidualScaleMode, validate_residual_scale
 
 
 class ArmBuilder(Protocol):
@@ -23,27 +22,16 @@ class ArmBuilder(Protocol):
         """Build the Arm backbone."""
 
 
-@dataclass(frozen=True)
-class _ArmSpec:
-    stage_widths: tuple[int, int, int]
-    stage_depths: tuple[int, int, int]
-    stage_passes: tuple[int, int, int]
-    stage_spatial_untied: tuple[bool, bool, bool]
-
-
-def _make_convnext_builder(spec: _ArmSpec) -> ArmBuilder:
+def _make_convnext_builder(stage_specs: tuple[StageSpec, StageSpec, StageSpec]) -> ArmBuilder:
     def _build(
         *,
         num_classes: int,
         residual_scale: ResidualScaleMode = "1.0",
     ) -> Backbone:
         return ConvNeXtV2Backbone(
-            stage_widths=spec.stage_widths,
-            stage_depths=spec.stage_depths,
-            stage_passes=spec.stage_passes,
+            stage_specs=stage_specs,
             num_classes=num_classes,
             residual_scale=residual_scale,
-            stage_spatial_untied=spec.stage_spatial_untied,
         )
 
     return _build
@@ -52,44 +40,23 @@ def _make_convnext_builder(spec: _ArmSpec) -> ArmBuilder:
 _ARM_BUILDERS: Final[Mapping[str, ArmBuilder]] = MappingProxyType(
     {
         "Distinct": _make_convnext_builder(
-            _ArmSpec(
-                stage_widths=(64, 128, 256),
-                stage_depths=(2, 2, 6),
-                stage_passes=(1, 1, 1),
-                stage_spatial_untied=(False, False, False),
-            )
+            (StageSpec(64, 2), StageSpec(128, 2), StageSpec(256, 6))
         ),
         "Looped": _make_convnext_builder(
-            _ArmSpec(
-                stage_widths=(64, 128, 256),
-                stage_depths=(2, 2, 1),
-                stage_passes=(1, 1, 6),
-                stage_spatial_untied=(False, False, False),
-            )
+            (StageSpec(64, 2), StageSpec(128, 2), StageSpec(256, 1, passes=6))
         ),
         "Looped-SpatialUntied": _make_convnext_builder(
-            _ArmSpec(
-                stage_widths=(64, 128, 256),
-                stage_depths=(2, 2, 1),
-                stage_passes=(1, 1, 6),
-                stage_spatial_untied=(False, False, True),
+            (
+                StageSpec(64, 2),
+                StageSpec(128, 2),
+                StageSpec(256, 1, passes=6, spatial_untied=True),
             )
         ),
         "Narrow": _make_convnext_builder(
-            _ArmSpec(
-                stage_widths=(32, 64, 128),
-                stage_depths=(2, 2, 6),
-                stage_passes=(1, 1, 1),
-                stage_spatial_untied=(False, False, False),
-            )
+            (StageSpec(32, 2), StageSpec(64, 2), StageSpec(128, 6))
         ),
         "Short": _make_convnext_builder(
-            _ArmSpec(
-                stage_widths=(64, 128, 256),
-                stage_depths=(2, 2, 1),
-                stage_passes=(1, 1, 1),
-                stage_spatial_untied=(False, False, False),
-            )
+            (StageSpec(64, 2), StageSpec(128, 2), StageSpec(256, 1))
         ),
     }
 )
@@ -107,8 +74,7 @@ def build_model(
     residual_scale: ResidualScaleMode = "1.0",
 ) -> Backbone:
     """Construct a backbone instance for a registered Arm."""
-    if residual_scale not in VALID_RESIDUAL_SCALES:
-        raise ValueError(f"unsupported residual_scale: {residual_scale!r}")
+    validate_residual_scale(residual_scale)
     try:
         builder = _ARM_BUILDERS[arm]
     except KeyError as exc:

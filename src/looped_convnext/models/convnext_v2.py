@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from looped_convnext.types import VALID_RESIDUAL_SCALES, ResidualScaleMode
+from looped_convnext.types import ResidualScaleMode, validate_residual_scale
 
 PassObserver = Callable[[int, torch.Tensor], None]
 
@@ -22,7 +23,7 @@ class Backbone(nn.Module):
         *,
         on_pass: PassObserver | None = None,
     ) -> torch.Tensor:
-        """Compute classification logits and optionally observe Stage 3 Passes."""
+        """Compute classification logits and optionally observe repeated Passes."""
         raise NotImplementedError
 
     def count_parameters(self) -> int:
@@ -65,8 +66,18 @@ class GlobalResponseNorm(nn.Module):
         return output
 
 
-class _ConvNeXtV2MlpBase(nn.Module):
-    """Shared channel-mixing MLP and residual addition for ConvNeXt V2 Blocks."""
+@dataclass(frozen=True)
+class StageSpec:
+    """Configuration for one ConvNeXt V2 Stage."""
+
+    width: int
+    depth: int
+    passes: int = 1
+    spatial_untied: bool = False
+
+
+class ConvNeXtV2BlockBase(nn.Module):
+    """Shared channel-mixing MLP and residual path for ConvNeXt V2 Blocks."""
 
     def __init__(self, width: int) -> None:
         super().__init__()
@@ -76,36 +87,32 @@ class _ConvNeXtV2MlpBase(nn.Module):
         self.grn = GlobalResponseNorm(4 * width)
         self.pwconv2 = nn.Linear(4 * width, width)
 
-    def _residual_add(
-        self,
-        inputs: torch.Tensor,
-        spatial: torch.Tensor,
-        residual_scale: float,
-    ) -> torch.Tensor:
-        outputs = spatial.permute(0, 2, 3, 1)
-        outputs = self.norm(outputs)
-        outputs = self.pwconv1(outputs)
-        outputs = self.act(outputs)
-        outputs = self.grn(outputs)
-        outputs = self.pwconv2(outputs)
-        outputs = outputs.permute(0, 3, 1, 2)
-        if residual_scale == 1.0:
-            result: torch.Tensor = inputs + outputs
-        else:
-            result = inputs + residual_scale * outputs
-        return result
+    def _spatial_conv(self, inputs: torch.Tensor, pass_index: int) -> torch.Tensor:
+        raise NotImplementedError
 
     def forward(
         self,
         inputs: torch.Tensor,
         *,
         pass_index: int = 0,
-        residual_scale: float = 1.0,
+        residual_multiplier: float = 1.0,
     ) -> torch.Tensor:
-        raise NotImplementedError
+        outputs = self._spatial_conv(inputs, pass_index)
+        outputs = outputs.permute(0, 2, 3, 1)
+        outputs = self.norm(outputs)
+        outputs = self.pwconv1(outputs)
+        outputs = self.act(outputs)
+        outputs = self.grn(outputs)
+        outputs = self.pwconv2(outputs)
+        outputs = outputs.permute(0, 3, 1, 2)
+        if residual_multiplier == 1.0:
+            result: torch.Tensor = inputs + outputs
+        else:
+            result = inputs + residual_multiplier * outputs
+        return result
 
 
-class ConvNeXtV2Block(_ConvNeXtV2MlpBase):
+class ConvNeXtV2Block(ConvNeXtV2BlockBase):
     """Single ConvNeXt V2 residual Block with depthwise spatial conv and GRN MLP."""
 
     def __init__(self, width: int, kernel_size: int = 7) -> None:
@@ -113,17 +120,12 @@ class ConvNeXtV2Block(_ConvNeXtV2MlpBase):
         padding = kernel_size // 2
         self.dwconv = nn.Conv2d(width, width, kernel_size, padding=padding, groups=width)
 
-    def forward(
-        self,
-        inputs: torch.Tensor,
-        *,
-        pass_index: int = 0,
-        residual_scale: float = 1.0,
-    ) -> torch.Tensor:
-        return self._residual_add(inputs, self.dwconv(inputs), residual_scale)
+    def _spatial_conv(self, inputs: torch.Tensor, pass_index: int) -> torch.Tensor:
+        result: torch.Tensor = self.dwconv(inputs)
+        return result
 
 
-class SpatialUntiedBlock(_ConvNeXtV2MlpBase):
+class SpatialUntiedBlock(ConvNeXtV2BlockBase):
     """Spatial-Untied Block with per-Pass depthwise filters and a shared GRN MLP."""
 
     def __init__(self, width: int, *, passes: int, kernel_size: int = 7) -> None:
@@ -138,18 +140,13 @@ class SpatialUntiedBlock(_ConvNeXtV2MlpBase):
             ]
         )
 
-    def forward(
-        self,
-        inputs: torch.Tensor,
-        *,
-        pass_index: int = 0,
-        residual_scale: float = 1.0,
-    ) -> torch.Tensor:
+    def _spatial_conv(self, inputs: torch.Tensor, pass_index: int) -> torch.Tensor:
         if not 0 <= pass_index < len(self.dwconvs):
             raise ValueError(
                 f"pass_index must be in [0, {len(self.dwconvs) - 1}], got {pass_index}"
             )
-        return self._residual_add(inputs, self.dwconvs[pass_index](inputs), residual_scale)
+        result: torch.Tensor = self.dwconvs[pass_index](inputs)
+        return result
 
 
 class RepeatedStage(nn.Module):
@@ -157,7 +154,7 @@ class RepeatedStage(nn.Module):
 
     def __init__(
         self,
-        blocks: Sequence[_ConvNeXtV2MlpBase],
+        blocks: Sequence[ConvNeXtV2BlockBase],
         passes: int,
         *,
         residual_scale: ResidualScaleMode = "1.0",
@@ -167,12 +164,11 @@ class RepeatedStage(nn.Module):
             raise ValueError("blocks must contain at least one Block")
         if passes < 1:
             raise ValueError(f"passes must be positive, got {passes}")
-        if residual_scale not in VALID_RESIDUAL_SCALES:
-            raise ValueError(f"unsupported residual_scale: {residual_scale!r}")
+        validate_residual_scale(residual_scale)
         self.blocks = nn.ModuleList(blocks)
         self.passes = passes
         self.residual_scale = residual_scale
-        self.effective_residual_scale = 1.0 if residual_scale == "1.0" else 1.0 / float(passes)
+        self.residual_multiplier: float = 1.0 if residual_scale == "1.0" else 1.0 / float(passes)
 
     def forward(
         self,
@@ -186,7 +182,7 @@ class RepeatedStage(nn.Module):
                 outputs = block(
                     outputs,
                     pass_index=pass_index,
-                    residual_scale=self.effective_residual_scale,
+                    residual_multiplier=self.residual_multiplier,
                 )
             if on_pass is not None:
                 on_pass(pass_index, outputs.detach().clone())
@@ -199,48 +195,38 @@ class ConvNeXtV2Backbone(Backbone):
     def __init__(
         self,
         *,
-        stage_widths: tuple[int, int, int],
-        stage_depths: tuple[int, int, int],
-        stage_passes: tuple[int, int, int],
+        stage_specs: tuple[StageSpec, StageSpec, StageSpec],
         num_classes: int,
         kernel_size: int = 7,
         residual_scale: ResidualScaleMode = "1.0",
-        stage_spatial_untied: tuple[bool, bool, bool] = (False, False, False),
     ) -> None:
         super().__init__()
-        if residual_scale not in VALID_RESIDUAL_SCALES:
-            raise ValueError(f"unsupported residual_scale: {residual_scale!r}")
-        self.stage_widths = stage_widths
-        self.stage_depths = stage_depths
-        self.stage_passes = stage_passes
+        validate_residual_scale(residual_scale)
+        self.stage_specs = stage_specs
         self.num_classes = num_classes
         self.kernel_size = kernel_size
         self.residual_scale = residual_scale
-        self.stage_spatial_untied = stage_spatial_untied
 
-        w1, w2, w3 = stage_widths
+        w1, w2, w3 = (spec.width for spec in stage_specs)
         self.stem = nn.Sequential(
             nn.Conv2d(3, w1, kernel_size=2, stride=2),
             LayerNorm2d(w1, eps=1e-6),
         )
 
         stages: list[RepeatedStage] = []
-        for width, depth, passes, spatial_untied in zip(
-            stage_widths,
-            stage_depths,
-            stage_passes,
-            stage_spatial_untied,
-            strict=True,
-        ):
-            blocks: list[_ConvNeXtV2MlpBase]
-            if spatial_untied:
+        for spec in stage_specs:
+            blocks: list[ConvNeXtV2BlockBase]
+            if spec.spatial_untied:
                 blocks = [
-                    SpatialUntiedBlock(width, passes=passes, kernel_size=kernel_size)
-                    for _ in range(depth)
+                    SpatialUntiedBlock(spec.width, passes=spec.passes, kernel_size=kernel_size)
+                    for _ in range(spec.depth)
                 ]
             else:
-                blocks = [ConvNeXtV2Block(width, kernel_size=kernel_size) for _ in range(depth)]
-            stages.append(RepeatedStage(blocks, passes=passes, residual_scale=residual_scale))
+                blocks = [
+                    ConvNeXtV2Block(spec.width, kernel_size=kernel_size)
+                    for _ in range(spec.depth)
+                ]
+            stages.append(RepeatedStage(blocks, passes=spec.passes, residual_scale=residual_scale))
         self.stages = nn.ModuleList(stages)
 
         self.transitions = nn.ModuleList(
@@ -274,6 +260,7 @@ class ConvNeXtV2Backbone(Backbone):
         *,
         on_pass: PassObserver | None = None,
     ) -> torch.Tensor:
+        """Compute classification logits and optionally observe Stage 3 Passes."""
         x = self.stem(inputs)
         x = self.stages[0](x)
         x = self.transitions[0](x)
@@ -289,9 +276,9 @@ class ConvNeXtV2Backbone(Backbone):
         """Compute exact conv and linear forward FLOPs (2 * MACs) for a square input."""
         if image_size < 4 or image_size % 4 != 0:
             raise ValueError(f"image_size must be a multiple of 4 >= 4, got {image_size}")
-        w1, w2, w3 = self.stage_widths
-        d1, d2, d3 = self.stage_depths
-        p1, p2, p3 = self.stage_passes
+        w1, w2, w3 = (spec.width for spec in self.stage_specs)
+        d1, d2, d3 = (spec.depth for spec in self.stage_specs)
+        p1, p2, p3 = (spec.passes for spec in self.stage_specs)
         k = self.kernel_size
 
         h1 = image_size // 2
