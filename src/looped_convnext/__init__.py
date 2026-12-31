@@ -4,6 +4,21 @@ from looped_convnext.adapters.datasets import CIFAR10Adapter, PathMNISTAdapter
 from looped_convnext.adapters.local_store import LocalArtifactStore
 from looped_convnext.adapters.subprocess_executor import SubprocessCommandExecutor
 from looped_convnext.adapters.synthetic_dataset import SyntheticDatasetAdapter
+from looped_convnext.analysis import (
+    AnalysisConfig,
+    AnalysisReport,
+    HypothesisVerdict,
+    McNemarResult,
+    MergedShardDataset,
+    PairedConfidenceInterval,
+    ShardMergeConflictError,
+    Verdict,
+    compute_mcnemar_test,
+    compute_paired_ci,
+    evaluate_hypotheses,
+    merge_shard_outputs,
+    run_analysis,
+)
 from looped_convnext.colab_launcher import (
     VALID_COLAB_GPUS,
     ColabCommandError,
@@ -56,6 +71,8 @@ from looped_convnext.types import (
 )
 
 __all__ = [
+    "AnalysisConfig",
+    "AnalysisReport",
     "ArtifactStore",
     "AuditCheckResult",
     "Backbone",
@@ -72,7 +89,11 @@ __all__ = [
     "DatasetSplitBundle",
     "FetchResult",
     "GoDecision",
+    "HypothesisVerdict",
     "LocalArtifactStore",
+    "McNemarResult",
+    "MergedShardDataset",
+    "PairedConfidenceInterval",
     "PassObserver",
     "PathMNISTAdapter",
     "PilotCandidateResult",
@@ -88,6 +109,7 @@ __all__ = [
     "RunMode",
     "RunResult",
     "SessionStatus",
+    "ShardMergeConflictError",
     "ShardRunSummary",
     "StatusResult",
     "StopResult",
@@ -97,13 +119,19 @@ __all__ = [
     "SyntheticDatasetAdapter",
     "VALID_COLAB_GPUS",
     "VALID_RESIDUAL_SCALES",
+    "Verdict",
     "audit_dataset",
     "build_model",
+    "compute_mcnemar_test",
     "compute_nll_and_ece",
+    "compute_paired_ci",
+    "evaluate_hypotheses",
     "execute_job_command",
     "fit_temperature",
+    "merge_shard_outputs",
     "registered_arms",
     "resolve_precision_policy",
+    "run_analysis",
     "run_experiment",
     "run_probes",
     "run_pilot_shard",

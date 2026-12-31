@@ -6,6 +6,7 @@
 --extra-index-url https://download.pytorch.org/whl/cpu
 torch==2.16.0+cpu
 numpy==2.6.0
+matplotlib==3.11.2
 pytest==9.2.0
 mypy==2.5.0
 ruff==0.17.8

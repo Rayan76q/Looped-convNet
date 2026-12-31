@@ -10,6 +10,7 @@ requires-python = ">=3.11"
 dependencies = [
     "torch>=2.5",
     "numpy>=1.26",
+    "matplotlib>=3.8",
 ]
 
 [project.optional-dependencies]
@@ -24,6 +25,7 @@ looped-run = "looped_convnext.cli:main"
 looped-colab = "looped_convnext.colab_cli:main"
 looped-shard = "looped_convnext.shard_cli:main"
 looped-probe = "looped_convnext.probe_cli:main"
+looped-analyze = "looped_convnext.analysis_cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
