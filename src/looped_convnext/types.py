@@ -226,5 +226,7 @@ class CommandExecutor(Protocol):
         args: Sequence[str],
         *,
         input_text: str | None = None,
+        cwd: str | None = None,
+        stream_output: bool = False,
     ) -> CommandResult:
-        """Execute args with optional stdin text and return the captured result."""
+        """Execute args with optional stdin text, cwd, and live output streaming."""

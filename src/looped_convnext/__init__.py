@@ -15,8 +15,7 @@ from looped_convnext.colab_launcher import (
     StatusResult,
     StopResult,
     SubmitResult,
-    build_remote_runner_command,
-    parse_seed_shard,
+    execute_job_command,
 )
 from looped_convnext.data_audit import AuditCheckResult, DataAuditReport, audit_dataset
 from looped_convnext.models.convnext_v2 import Backbone, PassObserver
@@ -73,8 +72,7 @@ __all__ = [
     "VALID_RESIDUAL_SCALES",
     "audit_dataset",
     "build_model",
-    "build_remote_runner_command",
-    "parse_seed_shard",
+    "execute_job_command",
     "registered_arms",
     "resolve_precision_policy",
     "run_experiment",

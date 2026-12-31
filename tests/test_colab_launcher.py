@@ -5,7 +5,6 @@ from __future__ import annotations
 import ast
 import json
 import sys
-import types
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,6 +28,8 @@ class RecordedCommand:
 
     args: tuple[str, ...]
     input_text: str | None
+    cwd: str | None
+    stream_output: bool
 
 
 CommandResponder = Callable[[tuple[str, ...], str | None], CommandResult]
@@ -46,9 +47,18 @@ class FakeCommandExecutor:
         args: Sequence[str],
         *,
         input_text: str | None = None,
+        cwd: str | None = None,
+        stream_output: bool = False,
     ) -> CommandResult:
         cmd = tuple(args)
-        self.calls.append(RecordedCommand(args=cmd, input_text=input_text))
+        self.calls.append(
+            RecordedCommand(
+                args=cmd,
+                input_text=input_text,
+                cwd=cwd,
+                stream_output=stream_output,
+            )
+        )
         if self._responder is not None:
             return self._responder(cmd, input_text)
         return CommandResult(args=cmd, returncode=0)
@@ -136,6 +146,10 @@ def test_submit_propagates_two_account_seed_shards_drive_paths_and_resume() -> N
         ("colab", "drivemount", "-s", "lc-sweep-pathmnist-s0-1-2", "/content/drive"),
         ("colab", "exec", "-s", "lc-sweep-pathmnist-s0-1-2", "--timeout", "0"),
     ]
+    assert executor_a.calls[0].stream_output is False
+    assert executor_a.calls[1].stream_output is True
+    assert executor_a.calls[1].input_text is None
+    assert executor_a.calls[2].stream_output is True
     bootstrap_a = executor_a.calls[2].input_text
     assert bootstrap_a is not None
     parsed_a = ast.parse(bootstrap_a)
@@ -148,6 +162,7 @@ def test_submit_propagates_two_account_seed_shards_drive_paths_and_resume() -> N
     assert runner_cmd_literals == [list(expected_cmd_a)]
     assert "git" in bootstrap_a
     assert "pip" in bootstrap_a
+    assert "--no-deps" not in bootstrap_a
     assert "DRIVE_OUTPUT_DIR.mkdir" in bootstrap_a
 
     executor_b = FakeCommandExecutor()
@@ -276,7 +291,7 @@ def test_stop_dispatches_single_all_default_and_rejects_conflict() -> None:
     assert conflict_executor.calls == []
 
 
-def test_fetch_downloads_only_json_metrics_and_skips_checkpoints(tmp_path: Path) -> None:
+def test_fetch_recursively_downloads_json_and_skips_checkpoints(tmp_path: Path) -> None:
     remote_root = "/content/drive/MyDrive/Looped-convNet/outputs"
 
     def responder(args: tuple[str, ...], _: str | None) -> CommandResult:
@@ -284,7 +299,15 @@ def test_fetch_downloads_only_json_metrics_and_skips_checkpoints(tmp_path: Path)
             return CommandResult(
                 args=args,
                 returncode=0,
-                stdout="checkpoints/\nmetrics/\npilot_report.json\nstray_model.pt\n",
+                stdout=(
+                    "checkpoints/\n"
+                    "metrics/\n"
+                    "pilot/\n"
+                    "probes/\n"
+                    "pilot_report.json\n"
+                    "stray_model.pt\n"
+                    "notes..txt\n"
+                ),
             )
         if args[1] == "ls" and args[4] == f"{remote_root}/metrics":
             return CommandResult(
@@ -296,6 +319,24 @@ def test_fetch_downloads_only_json_metrics_and_skips_checkpoints(tmp_path: Path)
                     "accidental.pt\n"
                     ".partial.tmp\n"
                 ),
+            )
+        if args[1] == "ls" and args[4] == f"{remote_root}/pilot":
+            return CommandResult(
+                args=args,
+                returncode=0,
+                stdout="checkpoints/\nmetrics/\n",
+            )
+        if args[1] == "ls" and args[4] == f"{remote_root}/pilot/metrics":
+            return CommandResult(
+                args=args,
+                returncode=0,
+                stdout="run_a.json\n",
+            )
+        if args[1] == "ls" and args[4] == f"{remote_root}/probes":
+            return CommandResult(
+                args=args,
+                returncode=0,
+                stdout="probe_a.json\n",
             )
         return CommandResult(args=args, returncode=0)
 
@@ -310,7 +351,13 @@ def test_fetch_downloads_only_json_metrics_and_skips_checkpoints(tmp_path: Path)
     )
 
     ls_paths = [call.args[4] for call in executor.calls if call.args[1] == "ls"]
-    assert ls_paths == [remote_root, f"{remote_root}/metrics"]
+    assert ls_paths == [
+        remote_root,
+        f"{remote_root}/metrics",
+        f"{remote_root}/pilot",
+        f"{remote_root}/pilot/metrics",
+        f"{remote_root}/probes",
+    ]
 
     downloads = [
         (call.args[4], call.args[5])
@@ -318,7 +365,6 @@ def test_fetch_downloads_only_json_metrics_and_skips_checkpoints(tmp_path: Path)
         if call.args[1] == "download"
     ]
     expected_downloads = [
-        (f"{remote_root}/pilot_report.json", str(local_dir / "pilot_report.json")),
         (
             f"{remote_root}/metrics/pathmnist__Distinct__n450__s0.json",
             str(local_dir / "metrics" / "pathmnist__Distinct__n450__s0.json"),
@@ -327,19 +373,32 @@ def test_fetch_downloads_only_json_metrics_and_skips_checkpoints(tmp_path: Path)
             f"{remote_root}/metrics/pathmnist__Looped__n450__s0.json",
             str(local_dir / "metrics" / "pathmnist__Looped__n450__s0.json"),
         ),
+        (
+            f"{remote_root}/pilot/metrics/run_a.json",
+            str(local_dir / "pilot" / "metrics" / "run_a.json"),
+        ),
+        (f"{remote_root}/pilot_report.json", str(local_dir / "pilot_report.json")),
+        (
+            f"{remote_root}/probes/probe_a.json",
+            str(local_dir / "probes" / "probe_a.json"),
+        ),
     ]
     assert downloads == expected_downloads
     assert result.downloaded_files == tuple(local for _, local in expected_downloads)
     assert result.skipped_entries == (
         "checkpoints/",
-        "stray_model.pt",
         "metrics/.partial.tmp",
         "metrics/accidental.pt",
+        "notes..txt",
+        "pilot/checkpoints/",
+        "stray_model.pt",
     )
     assert (local_dir / "metrics").is_dir()
+    assert (local_dir / "pilot" / "metrics").is_dir()
+    assert (local_dir / "probes").is_dir()
 
 
-def test_fetch_handles_flat_remote_dir_empty_dir_and_rejects_traversal(tmp_path: Path) -> None:
+def test_fetch_handles_flat_dir_empty_dir_root_rejection_and_traversal(tmp_path: Path) -> None:
     remote_root = "/content/drive/MyDrive/Looped-convNet/outputs"
 
     flat_executor = FakeCommandExecutor(
@@ -368,6 +427,18 @@ def test_fetch_handles_flat_remote_dir_empty_dir_and_rejects_traversal(tmp_path:
     )
     assert empty_result.downloaded_files == ()
     assert empty_result.skipped_entries == ()
+
+    with pytest.raises(ValueError, match="root"):
+        ColabJobSpec(dataset="pathmnist", drive_mount_path="/", drive_output_dir="/outputs")
+
+    root_executor = FakeCommandExecutor()
+    with pytest.raises(ValueError, match="root"):
+        ColabJobLauncher(root_executor).fetch(
+            session_name="lc-pilot-pathmnist-s0",
+            drive_output_dir="/",
+            local_dir=tmp_path / "root",
+        )
+    assert root_executor.calls == []
 
     traversal_executor = FakeCommandExecutor(
         responder=lambda args, _: CommandResult(args=args, returncode=0, stdout="../escape.json\n")
@@ -467,7 +538,7 @@ def test_colab_cli_submit_status_fetch_stop_and_gpu_validation(
     assert stop_executor.calls[0].args == ("colab", "stop", "--all")
 
 
-def test_subprocess_command_executor_captures_stdout_stderr_and_stdin() -> None:
+def test_subprocess_command_executor_captures_and_streams_output(tmp_path: Path) -> None:
     executor = SubprocessCommandExecutor()
     script = (
         "import sys; "
@@ -477,12 +548,21 @@ def test_subprocess_command_executor_captures_stdout_stderr_and_stdin() -> None:
         "raise SystemExit(3)"
     )
 
-    result = executor.run([sys.executable, "-c", script], input_text="ping")
+    captured = executor.run([sys.executable, "-c", script], input_text="ping")
+    assert captured.returncode == 3
+    assert captured.stdout == "out:ping"
+    assert captured.stderr == "err:ok"
+    assert captured.args == (sys.executable, "-c", script)
 
-    assert result.returncode == 3
-    assert result.stdout == "out:ping"
-    assert result.stderr == "err:ok"
-    assert result.args == (sys.executable, "-c", script)
+    streamed_script = "import os, sys; sys.stdout.write(os.getcwd()); raise SystemExit(4)"
+    streamed = executor.run(
+        [sys.executable, "-c", streamed_script],
+        cwd=str(tmp_path),
+        stream_output=True,
+    )
+    assert streamed.returncode == 4
+    assert streamed.stdout == ""
+    assert streamed.stderr == ""
 
 
 def test_fallback_notebook_matches_cli_runner_entrypoint() -> None:
@@ -504,9 +584,9 @@ def test_fallback_notebook_matches_cli_runner_entrypoint() -> None:
 
     joined_code = "\n".join(code_cells)
     assert "drive.mount" in joined_code
-    assert "git" in joined_code
-    assert "pip" in joined_code
-    assert "subprocess.run" in joined_code
+    assert "--no-deps" not in joined_code
+    for token in ("clone", "fetch", "checkout", "symbolic-ref", "pull", "pip", "install", "-e"):
+        assert token in code_cells[2]
 
     params_cell = code_cells[0]
     runner_cell = code_cells[3]
@@ -514,7 +594,7 @@ def test_fallback_notebook_matches_cli_runner_entrypoint() -> None:
     for overrides, expected_cmd, expected_spec in [
         (
             {},
-            [
+            (
                 "python",
                 "-m",
                 "looped_convnext.shard_cli",
@@ -531,12 +611,12 @@ def test_fallback_notebook_matches_cli_runner_entrypoint() -> None:
                 "auto",
                 "--device",
                 "cuda",
-            ],
+            ),
             ColabJobSpec(dataset="pathmnist", mode="sweep", seeds=(0, 1, 2), resume=True),
         ),
         (
             {"SEEDS": "3,4", "MODE": "pilot", "RESUME": False},
-            [
+            (
                 "python",
                 "-m",
                 "looped_convnext.shard_cli",
@@ -553,41 +633,22 @@ def test_fallback_notebook_matches_cli_runner_entrypoint() -> None:
                 "auto",
                 "--device",
                 "cuda",
-            ],
+            ),
             ColabJobSpec(dataset="pathmnist", mode="pilot", seeds=(3, 4), resume=False),
         ),
     ]:
-        recorded_runs: list[tuple[list[str], str | None, bool]] = []
-
-        def _fake_run(
-            cmd: Sequence[str],
-            cwd: str | None = None,
-            check: bool = False,
-            _log: list[tuple[list[str], str | None, bool]] = recorded_runs,
-        ) -> None:
-            _log.append((list(cmd), cwd, check))
-
-        fake_subprocess = types.SimpleNamespace(run=_fake_run)
-        namespace: dict[str, object] = {}
+        notebook_executor = FakeCommandExecutor()
+        namespace: dict[str, object] = {"COMMAND_EXECUTOR": notebook_executor}
         exec(params_cell, namespace)
         namespace.update(overrides)
-        namespace["subprocess"] = fake_subprocess
-        orig_subprocess = sys.modules.get("subprocess")
-        sys.modules["subprocess"] = fake_subprocess  # type: ignore[assignment]
-        try:
-            exec(runner_cell, namespace)
-        finally:
-            if orig_subprocess is None:
-                sys.modules.pop("subprocess", None)
-            else:
-                sys.modules["subprocess"] = orig_subprocess
+        exec(runner_cell, namespace)
 
-        assert len(recorded_runs) == 1
-        actual_cmd, actual_cwd, actual_check = recorded_runs[0]
-        assert actual_cwd == "/content/Looped-convNet"
-        assert actual_check is True
-        assert actual_cmd == expected_cmd
+        assert len(notebook_executor.calls) == 1
+        call = notebook_executor.calls[0]
+        assert call.cwd == "/content/Looped-convNet"
+        assert call.stream_output is True
+        assert call.args == expected_cmd
 
         cli_executor = FakeCommandExecutor()
         submit_result = ColabJobLauncher(cli_executor).submit(expected_spec)
-        assert actual_cmd == list(submit_result.remote_command)
+        assert call.args == submit_result.remote_command

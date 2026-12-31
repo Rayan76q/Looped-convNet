@@ -16,18 +16,35 @@ class SubprocessCommandExecutor:
         args: Sequence[str],
         *,
         input_text: str | None = None,
+        cwd: str | None = None,
+        stream_output: bool = False,
     ) -> CommandResult:
         command = tuple(args)
+        if stream_output:
+            completed = subprocess.run(
+                list(command),
+                input=input_text,
+                text=True,
+                cwd=cwd,
+                check=False,
+            )
+            return CommandResult(
+                args=command,
+                returncode=completed.returncode,
+                stdout="",
+                stderr="",
+            )
         completed = subprocess.run(
             list(command),
             input=input_text,
             text=True,
+            cwd=cwd,
             capture_output=True,
             check=False,
         )
         return CommandResult(
             args=command,
             returncode=completed.returncode,
-            stdout=completed.stdout,
-            stderr=completed.stderr,
+            stdout=completed.stdout or "",
+            stderr=completed.stderr or "",
         )

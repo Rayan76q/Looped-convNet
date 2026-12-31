@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
@@ -61,7 +62,10 @@ def _validate_posix_abs_path(path: str, *, field_name: str) -> PurePosixPath:
         raise ValueError(f"{field_name} must be an absolute POSIX path, got {path!r}")
     if any(part == ".." for part in path.split("/")):
         raise ValueError(f"{field_name} must not contain '..' segments, got {path!r}")
-    return PurePosixPath(path)
+    normalized = PurePosixPath(path)
+    if normalized == PurePosixPath("/"):
+        raise ValueError(f"{field_name} must not be root '/', got {path!r}")
+    return normalized
 
 
 def _validate_session_name(session_name: str) -> str:
@@ -72,6 +76,17 @@ def _validate_session_name(session_name: str) -> str:
     return session_name
 
 
+def _normalize_seeds(seeds: Sequence[int]) -> tuple[int, ...]:
+    if not seeds:
+        raise ValueError("seeds must be non-empty")
+    for seed in seeds:
+        if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
+            raise ValueError(f"seeds must be non-negative integers, got {seed!r}")
+    if len(set(seeds)) != len(seeds):
+        raise ValueError(f"seeds must not contain duplicates: {tuple(seeds)!r}")
+    return tuple(sorted(seeds))
+
+
 def parse_seed_shard(raw: str) -> tuple[int, ...]:
     """Parse a comma-separated list of unique non-negative seed integers."""
     if not raw or not raw.strip():
@@ -79,18 +94,14 @@ def parse_seed_shard(raw: str) -> tuple[int, ...]:
     parts = [part.strip() for part in raw.split(",")]
     if any(not part for part in parts):
         raise ValueError(f"seed shard contains an empty entry: {raw!r}")
-    seeds: list[int] = []
+    parsed: list[int] = []
     for part in parts:
         try:
             seed = int(part)
         except ValueError as exc:
             raise ValueError(f"seed shard entries must be integers, got {part!r}") from exc
-        if seed < 0:
-            raise ValueError(f"seed shard entries must be non-negative, got {seed}")
-        seeds.append(seed)
-    if len(set(seeds)) != len(seeds):
-        raise ValueError(f"seed shard contains duplicate seeds: {raw!r}")
-    return tuple(sorted(seeds))
+        parsed.append(seed)
+    return _normalize_seeds(parsed)
 
 
 @dataclass(frozen=True)
@@ -123,14 +134,7 @@ class ColabJobSpec:
             raise ValueError(f"unsupported mode: {self.mode!r}")
         if self.precision not in VALID_PRECISION_MODES:
             raise ValueError(f"unsupported precision mode: {self.precision!r}")
-        if not self.seeds:
-            raise ValueError("seeds must be non-empty")
-        for seed in self.seeds:
-            if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
-                raise ValueError(f"seeds must be non-negative integers, got {seed!r}")
-        if len(set(self.seeds)) != len(self.seeds):
-            raise ValueError(f"seeds must not contain duplicates: {self.seeds!r}")
-        object.__setattr__(self, "seeds", tuple(sorted(self.seeds)))
+        object.__setattr__(self, "seeds", _normalize_seeds(self.seeds))
 
         mount_path = _validate_posix_abs_path(
             self.drive_mount_path,
@@ -140,7 +144,7 @@ class ColabJobSpec:
             self.drive_output_dir,
             field_name="drive_output_dir",
         )
-        _validate_posix_abs_path(
+        repo_path = _validate_posix_abs_path(
             self.remote_repo_dir,
             field_name="remote_repo_dir",
         )
@@ -149,6 +153,9 @@ class ColabJobSpec:
                 f"drive_output_dir ({self.drive_output_dir!r}) must be inside "
                 f"drive_mount_path ({self.drive_mount_path!r})"
             )
+        object.__setattr__(self, "drive_mount_path", str(mount_path))
+        object.__setattr__(self, "drive_output_dir", str(output_path))
+        object.__setattr__(self, "remote_repo_dir", str(repo_path))
 
         if self.session_name is not None:
             _validate_session_name(self.session_name)
@@ -178,7 +185,7 @@ def build_remote_runner_command(spec: ColabJobSpec) -> tuple[str, ...]:
         "--seeds",
         ",".join(str(seed) for seed in spec.seeds),
         "--output-dir",
-        spec.drive_output_dir.rstrip("/"),
+        spec.drive_output_dir,
         "--resume" if spec.resume else "--no-resume",
         "--precision",
         spec.precision,
@@ -186,6 +193,25 @@ def build_remote_runner_command(spec: ColabJobSpec) -> tuple[str, ...]:
         "cuda",
         *spec.extra_args,
     )
+
+
+def execute_job_command(
+    spec: ColabJobSpec,
+    executor: CommandExecutor,
+    *,
+    stream_output: bool = True,
+) -> CommandResult:
+    """Execute the shared remote runner command through an injected CommandExecutor."""
+    command = build_remote_runner_command(spec)
+    result = executor.run(command, cwd=spec.remote_repo_dir, stream_output=stream_output)
+    if result.returncode != 0:
+        raise ColabCommandError(
+            command=command,
+            returncode=result.returncode,
+            stdout=result.stdout,
+            stderr=result.stderr,
+        )
+    return result
 
 
 def _render_remote_bootstrap_script(spec: ColabJobSpec) -> str:
@@ -199,8 +225,8 @@ def _render_remote_bootstrap_script(spec: ColabJobSpec) -> str:
             "",
             f"REPO_URL = {spec.repo_url!r}",
             f"GIT_REF = {spec.git_ref!r}",
-            f"REPO_DIR = Path({spec.remote_repo_dir.rstrip('/')!r})",
-            f"DRIVE_OUTPUT_DIR = Path({spec.drive_output_dir.rstrip('/')!r})",
+            f"REPO_DIR = Path({spec.remote_repo_dir!r})",
+            f"DRIVE_OUTPUT_DIR = Path({spec.drive_output_dir!r})",
             f"RUNNER_COMMAND = {remote_command!r}",
             "",
             "if not (REPO_DIR / '.git').exists():",
@@ -224,7 +250,7 @@ def _render_remote_bootstrap_script(spec: ColabJobSpec) -> str:
             "        check=True,",
             "    )",
             "subprocess.run(",
-            "    [sys.executable, '-m', 'pip', 'install', '-q', '--no-deps', '-e', str(REPO_DIR)],",
+            "    [sys.executable, '-m', 'pip', 'install', '-q', '-e', str(REPO_DIR)],",
             "    check=True,",
             ")",
             "DRIVE_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)",
@@ -310,7 +336,7 @@ class FetchResult:
 def _validate_remote_entry(entry: str) -> str:
     """Validate a single entry returned by `colab ls` against path traversal."""
     name = entry.rstrip("/")
-    if not name or name in {".", ".."} or "/" in name or "\\" in name or ".." in name:
+    if not name or name in {".", ".."} or "/" in name or "\\" in name:
         raise ValueError(f"unsafe remote entry: {entry!r}")
     return entry
 
@@ -376,8 +402,15 @@ class ColabJobLauncher:
         args: tuple[str, ...],
         *,
         input_text: str | None = None,
+        cwd: str | None = None,
+        stream_output: bool = False,
     ) -> CommandResult:
-        result = self._executor.run(args, input_text=input_text)
+        result = self._executor.run(
+            args,
+            input_text=input_text,
+            cwd=cwd,
+            stream_output=stream_output,
+        )
         if result.returncode != 0:
             raise ColabCommandError(
                 command=args,
@@ -396,20 +429,20 @@ class ColabJobLauncher:
             "drivemount",
             "-s",
             session,
-            spec.drive_mount_path.rstrip("/"),
+            spec.drive_mount_path,
         )
         exec_cmd = (self._colab_bin, "exec", "-s", session, "--timeout", "0")
         bootstrap_script = _render_remote_bootstrap_script(spec)
 
         self._run_checked(new_cmd)
-        self._run_checked(mount_cmd)
-        self._run_checked(exec_cmd, input_text=bootstrap_script)
+        self._run_checked(mount_cmd, stream_output=True)
+        self._run_checked(exec_cmd, input_text=bootstrap_script, stream_output=True)
 
         return SubmitResult(
             session_name=session,
             gpu=spec.gpu,
             seeds=spec.seeds,
-            drive_output_dir=spec.drive_output_dir.rstrip("/"),
+            drive_output_dir=spec.drive_output_dir,
             resume=spec.resume,
             remote_command=build_remote_runner_command(spec),
             executed_commands=(new_cmd, mount_cmd, exec_cmd),
@@ -453,70 +486,41 @@ class ColabJobLauncher:
             executed_commands=(cmd,),
         )
 
-    def fetch(
+    def _fetch_directory(
         self,
         *,
         session_name: str,
-        drive_output_dir: str = DEFAULT_DRIVE_OUTPUT_DIR,
+        remote_dir: str,
         local_dir: Path,
-    ) -> FetchResult:
-        """Download JSON metrics from Google Drive while leaving checkpoints on Drive."""
-        _validate_session_name(session_name)
-        _validate_posix_abs_path(drive_output_dir, field_name="drive_output_dir")
-        remote_root = drive_output_dir.rstrip("/")
-        target_root = Path(local_dir)
-        executed: list[tuple[str, ...]] = []
-        downloaded: list[str] = []
-        skipped: list[str] = []
+        rel_prefix: str,
+        executed: list[tuple[str, ...]],
+        downloaded: list[str],
+        skipped: list[str],
+    ) -> None:
+        ls_cmd = (self._colab_bin, "ls", "-s", session_name, remote_dir)
+        executed.append(ls_cmd)
+        entries = _parse_ls_entries(self._run_checked(ls_cmd).stdout)
 
-        root_ls_cmd = (self._colab_bin, "ls", "-s", session_name, remote_root)
-        executed.append(root_ls_cmd)
-        root_entries = _parse_ls_entries(self._run_checked(root_ls_cmd).stdout)
-
-        has_metrics_dir = False
-        root_json_files: list[str] = []
-        for entry in sorted(root_entries):
-            if entry == "metrics/":
-                has_metrics_dir = True
-            elif entry.endswith("/"):
-                skipped.append(entry)
-            elif entry.endswith(".json") and not entry.startswith("."):
-                root_json_files.append(entry)
-            else:
-                skipped.append(entry)
-
-        target_root.mkdir(parents=True, exist_ok=True)
-        for name in root_json_files:
-            remote_path = f"{remote_root}/{name}"
-            local_path = target_root / name
-            dl_cmd = (
-                self._colab_bin,
-                "download",
-                "-s",
-                session_name,
-                remote_path,
-                str(local_path),
-            )
-            executed.append(dl_cmd)
-            self._run_checked(dl_cmd)
-            downloaded.append(str(local_path))
-
-        if has_metrics_dir:
-            metrics_remote = f"{remote_root}/metrics"
-            metrics_ls_cmd = (self._colab_bin, "ls", "-s", session_name, metrics_remote)
-            executed.append(metrics_ls_cmd)
-            metrics_entries = _parse_ls_entries(self._run_checked(metrics_ls_cmd).stdout)
-            metrics_json_files: list[str] = []
-            for entry in sorted(metrics_entries):
-                if entry.endswith("/") or not entry.endswith(".json") or entry.startswith("."):
-                    skipped.append(f"metrics/{entry}")
-                else:
-                    metrics_json_files.append(entry)
-            metrics_local_dir = target_root / "metrics"
-            metrics_local_dir.mkdir(parents=True, exist_ok=True)
-            for name in metrics_json_files:
-                remote_path = f"{metrics_remote}/{name}"
-                local_path = metrics_local_dir / name
+        for entry in sorted(entries):
+            if entry.endswith("/"):
+                dir_name = entry.rstrip("/")
+                if dir_name == "checkpoints":
+                    skipped.append(f"{rel_prefix}{entry}")
+                    continue
+                self._fetch_directory(
+                    session_name=session_name,
+                    remote_dir=f"{remote_dir}/{dir_name}",
+                    local_dir=local_dir / dir_name,
+                    rel_prefix=f"{rel_prefix}{entry}",
+                    executed=executed,
+                    downloaded=downloaded,
+                    skipped=skipped,
+                )
+                continue
+            if entry.endswith(".json") and not entry.startswith("."):
+                local_dir.mkdir(parents=True, exist_ok=True)
+                remote_path = f"{remote_dir}/{entry}"
+                local_path = local_dir / entry
                 dl_cmd = (
                     self._colab_bin,
                     "download",
@@ -528,6 +532,33 @@ class ColabJobLauncher:
                 executed.append(dl_cmd)
                 self._run_checked(dl_cmd)
                 downloaded.append(str(local_path))
+                continue
+            skipped.append(f"{rel_prefix}{entry}")
+
+    def fetch(
+        self,
+        *,
+        session_name: str,
+        drive_output_dir: str = DEFAULT_DRIVE_OUTPUT_DIR,
+        local_dir: Path,
+    ) -> FetchResult:
+        """Recursively download JSON metrics from Google Drive, skipping checkpoints."""
+        _validate_session_name(session_name)
+        remote_root = str(_validate_posix_abs_path(drive_output_dir, field_name="drive_output_dir"))
+        target_root = Path(local_dir)
+        executed: list[tuple[str, ...]] = []
+        downloaded: list[str] = []
+        skipped: list[str] = []
+
+        self._fetch_directory(
+            session_name=session_name,
+            remote_dir=remote_root,
+            local_dir=target_root,
+            rel_prefix="",
+            executed=executed,
+            downloaded=downloaded,
+            skipped=skipped,
+        )
 
         return FetchResult(
             session_name=session_name,
