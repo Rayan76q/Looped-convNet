@@ -51,6 +51,20 @@ def normalize_seeds(seeds: Sequence[int]) -> tuple[int, ...]:
     return tuple(sorted(seeds))
 
 
+def format_run_id(
+    dataset: str,
+    arm: str,
+    sample_size: int,
+    seed: int,
+    suffix: str = "",
+) -> str:
+    """Build the canonical deterministic identifier for one Run across Shards."""
+    base = f"{dataset}__{arm}__n{sample_size}__s{seed}"
+    if suffix:
+        return f"{base}__{suffix}"
+    return base
+
+
 def validate_safe_artifact_id(
     value: str,
     *,
@@ -148,10 +162,13 @@ class RunConfig:
     @property
     def run_id(self) -> str:
         """Deterministic identifier for this Run across Shards."""
-        base = f"{self.dataset}__{self.arm}__n{self.sample_size}__s{self.seed}"
-        if self.run_id_suffix:
-            return f"{base}__{self.run_id_suffix}"
-        return base
+        return format_run_id(
+            self.dataset,
+            self.arm,
+            self.sample_size,
+            self.seed,
+            self.run_id_suffix,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this config into JSON-compatible primitives."""
@@ -246,6 +263,15 @@ class RunResult:
         return cls(**data)
 
 
+@dataclass(frozen=True)
+class StoredJsonRecord:
+    """One persisted JSON artifact read from an ArtifactStore."""
+
+    artifact_id: str
+    source: str
+    payload: dict[str, Any]
+
+
 class ArtifactStore(Protocol):
     """Adapter interface for persisting Run metrics and checkpoints."""
 
@@ -281,6 +307,15 @@ class ArtifactStore(Protocol):
 
     def load_probe(self, probe_id: str) -> dict[str, Any]:
         """Load persisted JSON diagnostics for a Probe."""
+
+    def list_metrics_records(self) -> tuple[StoredJsonRecord, ...]:
+        """Return all persisted Run metrics JSON records discovered under this store."""
+
+    def list_probe_records(self) -> tuple[StoredJsonRecord, ...]:
+        """Return all persisted Probe JSON records discovered under this store."""
+
+    def save_analysis_file(self, filename: str, data: bytes) -> str:
+        """Atomically persist a generated analysis artifact file and return its location."""
 
 
 @dataclass(frozen=True)

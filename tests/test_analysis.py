@@ -5,11 +5,13 @@ from __future__ import annotations
 import csv
 import json
 import time
+import warnings
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from looped_convnext.adapters.local_store import LocalArtifactStore
 from looped_convnext.analysis import (
     AnalysisConfig,
     ShardMergeConflictError,
@@ -26,6 +28,7 @@ from looped_convnext.probes import (
     PassCountPoint,
     PerImagePrediction,
     ProbeResult,
+    ProbeTargetSplit,
     TrajectoryMetrics,
 )
 from looped_convnext.types import RunConfig, RunResult
@@ -93,120 +96,9 @@ def _make_run_result(
     )
 
 
-def _write_json(path: Path, payload: dict[str, Any]) -> None:
+def _write_raw_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-
-
-def test_merge_shard_outputs_disjoint_order_independent_and_complete(tmp_path: Path) -> None:
-    shard_a = tmp_path / "shard_a"
-    shard_b = tmp_path / "shard_b"
-    sample_sizes = (450, 89996)
-
-    for arm in ALL_ARMS:
-        for size in sample_sizes:
-            for seed in (0, 1, 2):
-                result = _make_run_result(arm=arm, sample_size=size, seed=seed)
-                _write_json(shard_a / "metrics" / f"{result.run_id}.json", result.to_dict())
-            for seed in (3, 4):
-                result = _make_run_result(arm=arm, sample_size=size, seed=seed)
-                _write_json(shard_b / "metrics" / f"{result.run_id}.json", result.to_dict())
-
-    merged_ab = merge_shard_outputs(
-        [shard_a, shard_b],
-        dataset="pathmnist",
-        expected_arms=ALL_ARMS,
-        expected_sample_sizes=sample_sizes,
-        expected_seeds=(0, 1, 2, 3, 4),
-    )
-    merged_ba = merge_shard_outputs(
-        [shard_b, shard_a],
-        dataset="pathmnist",
-        expected_arms=ALL_ARMS,
-        expected_sample_sizes=sample_sizes,
-        expected_seeds=(0, 1, 2, 3, 4),
-    )
-
-    assert len(merged_ab.runs) == 50
-    assert len(merged_ab.expected_run_ids) == 50
-    assert merged_ab.missing_run_ids == ()
-    assert merged_ab.unexpected_run_ids == ()
-    assert merged_ab.duplicate_identical_ids == ()
-    assert merged_ab.conflicts == ()
-    assert merged_ab.to_dict() == merged_ba.to_dict()
-
-
-def test_merge_shard_outputs_deduplicates_identical_and_detects_conflicts(tmp_path: Path) -> None:
-    shard_a = tmp_path / "shard_a"
-    shard_b = tmp_path / "shard_b"
-
-    same = _make_run_result(arm="Looped", sample_size=450, seed=0, ema_test_acc=0.80)
-    _write_json(shard_a / "metrics" / f"{same.run_id}.json", same.to_dict())
-    _write_json(shard_b / "metrics" / f"{same.run_id}.json", same.to_dict())
-
-    dup_only = merge_shard_outputs(
-        [shard_a, shard_b],
-        dataset="pathmnist",
-        expected_arms=("Looped", "Distinct"),
-        expected_sample_sizes=(450,),
-        expected_seeds=(0, 1),
-    )
-    assert len(dup_only.runs) == 1
-    assert dup_only.duplicate_identical_ids == ("pathmnist__Looped__n450__s0",)
-    assert dup_only.conflicts == ()
-    assert dup_only.missing_run_ids == (
-        "pathmnist__Distinct__n450__s0",
-        "pathmnist__Distinct__n450__s1",
-        "pathmnist__Looped__n450__s1",
-    )
-
-    conflict_a = _make_run_result(arm="Distinct", sample_size=450, seed=1, ema_test_acc=0.70)
-    conflict_b = _make_run_result(arm="Distinct", sample_size=450, seed=1, ema_test_acc=0.75)
-    _write_json(shard_a / "metrics" / f"{conflict_a.run_id}.json", conflict_a.to_dict())
-    _write_json(shard_b / "metrics" / f"{conflict_b.run_id}.json", conflict_b.to_dict())
-
-    with pytest.raises(ShardMergeConflictError) as exc_info:
-        merge_shard_outputs(
-            [shard_a, shard_b],
-            dataset="pathmnist",
-            expected_arms=("Looped", "Distinct"),
-            expected_sample_sizes=(450,),
-            expected_seeds=(0, 1),
-        )
-    assert len(exc_info.value.conflicts) == 1
-    conflict = exc_info.value.conflicts[0]
-    assert conflict.artifact_kind == "metrics"
-    assert conflict.artifact_id == "pathmnist__Distinct__n450__s1"
-    assert conflict.differing_fields == ("ema_test_acc",)
-
-    tolerant = merge_shard_outputs(
-        [shard_a, shard_b],
-        dataset="pathmnist",
-        expected_arms=("Looped", "Distinct"),
-        expected_sample_sizes=(450,),
-        expected_seeds=(0, 1),
-        raise_on_conflict=False,
-    )
-    assert len(tolerant.conflicts) == 1
-    assert len(tolerant.runs) == 2
-
-
-def test_merge_shard_outputs_rejects_nonfinite_json_and_stem_mismatch(tmp_path: Path) -> None:
-    bad_nan = tmp_path / "bad_nan"
-    run = _make_run_result(arm="Looped", sample_size=450, seed=0)
-    payload = run.to_dict()
-    payload["ema_test_acc"] = float("nan")
-    nan_path = bad_nan / "metrics" / f"{run.run_id}.json"
-    nan_path.parent.mkdir(parents=True, exist_ok=True)
-    nan_path.write_text(json.dumps(payload), encoding="utf-8")
-
-    with pytest.raises(ValueError, match="non-finite"):
-        merge_shard_outputs([bad_nan], dataset="pathmnist")
-
-    bad_stem = tmp_path / "bad_stem"
-    _write_json(bad_stem / "metrics" / "wrong_name.json", run.to_dict())
-    with pytest.raises(ValueError, match="mismatch"):
-        merge_shard_outputs([bad_stem], dataset="pathmnist")
+    path.write_text(json.dumps(payload), encoding="utf-8")
 
 
 def _make_prediction_pair(
@@ -243,6 +135,268 @@ def _make_prediction_pair(
         preds_b.append(PerImagePrediction(idx, true_cls, wrong_cls, 0.55))
         idx += 1
     return preds_a, preds_b
+
+
+def _make_probe_result(
+    *,
+    dataset: str = "pathmnist",
+    arm: str = "Looped",
+    sample_size: int = 450,
+    seed: int = 0,
+    predictions: tuple[PerImagePrediction, ...],
+    stage3_passes: int = 6,
+    early_exit_offset: float = 0.0,
+    target_split: ProbeTargetSplit = "test",
+    use_ema: bool = True,
+    probe_id_override: str | None = None,
+) -> ProbeResult:
+    run = _make_run_result(dataset=dataset, arm=arm, sample_size=sample_size, seed=seed)
+    weights_tag = "ema" if use_ema else "online"
+    probe_id = probe_id_override or f"{run.run_id}__{target_split}__{weights_tag}"
+    early_exit = tuple(
+        EarlyExitPassMetrics(
+            pass_number=p,
+            accuracy=min(0.95, 0.55 + 0.05 * p + early_exit_offset),
+            loss=max(0.1, 1.2 - 0.1 * p),
+        )
+        for p in range(1, stage3_passes + 1)
+    )
+    cosines = tuple(0.3 + 0.05 * i for i in range(max(0, stage3_passes - 1)))
+    norms = tuple(1.5 - 0.1 * i for i in range(stage3_passes))
+    calibration = CalibrationMetrics(
+        fitted_temperature=1.35 if arm == "Looped" else 1.55,
+        num_bins=15,
+        val_nll_before=0.52,
+        val_nll_after=0.44,
+        val_ece_before=0.09,
+        val_ece_after=0.03,
+        target_nll_before=0.55,
+        target_nll_after=0.46,
+        target_ece_before=0.11 if arm == "Looped" else 0.14,
+        target_ece_after=0.04 if arm == "Looped" else 0.06,
+    )
+    curve = (
+        PassCountPoint(
+            passes=stage3_passes,
+            residual_multiplier=1.0,
+            spatial_policy="shared",
+            accuracy=early_exit[-1].accuracy,
+            loss=early_exit[-1].loss,
+        ),
+    )
+    return ProbeResult(
+        probe_id=probe_id,
+        run_id=run.run_id,
+        dataset=dataset,
+        arm=arm,
+        sample_size=sample_size,
+        seed=seed,
+        residual_scale="1.0",
+        target_split=target_split,
+        use_ema=use_ema,
+        stage3_passes=stage3_passes,
+        stage3_residual_multiplier=1.0,
+        target_accuracy=early_exit[-1].accuracy,
+        target_loss=early_exit[-1].loss,
+        trajectory=TrajectoryMetrics(
+            stage3_passes=stage3_passes,
+            early_exit=early_exit,
+            consecutive_cosines=cosines,
+            residual_norms=norms,
+            straightness=0.82 if arm == "Looped" else 0.65,
+        ),
+        extra_pass_curve=curve,
+        euler_refinement_curve=curve,
+        calibration=calibration,
+        predictions=predictions,
+        wall_seconds=1.2,
+        config=run.config,
+    )
+
+
+def test_merge_shard_outputs_disjoint_order_independent_and_overlapping(tmp_path: Path) -> None:
+    shard_a = LocalArtifactStore(tmp_path / "shard_a")
+    shard_b = LocalArtifactStore(tmp_path / "shard_b")
+    sample_sizes = (450, 89996)
+
+    for arm in ALL_ARMS:
+        for size in sample_sizes:
+            for seed in (0, 1, 2):
+                result = _make_run_result(arm=arm, sample_size=size, seed=seed)
+                shard_a.save_metrics(result.run_id, result.to_dict())
+            for seed in (3, 4):
+                result = _make_run_result(arm=arm, sample_size=size, seed=seed)
+                shard_b.save_metrics(result.run_id, result.to_dict())
+
+    merged_ab = merge_shard_outputs(
+        [shard_a, shard_b],
+        dataset="pathmnist",
+        expected_arms=ALL_ARMS,
+        expected_sample_sizes=sample_sizes,
+        expected_seeds=(0, 1, 2, 3, 4),
+    )
+    merged_ba = merge_shard_outputs(
+        [shard_b, shard_a],
+        dataset="pathmnist",
+        expected_arms=ALL_ARMS,
+        expected_sample_sizes=sample_sizes,
+        expected_seeds=(0, 1, 2, 3, 4),
+    )
+
+    assert len(merged_ab.runs) == 50
+    assert len(merged_ab.expected_run_ids) == 50
+    assert merged_ab.missing_run_ids == ()
+    assert merged_ab.unexpected_run_ids == ()
+    assert merged_ab.duplicate_identical_ids == ()
+    assert merged_ab.conflicts == ()
+    assert merged_ab.to_dict() == merged_ba.to_dict()
+
+    # Overlapping stores pointing to the same physical files do not falsely flag duplicates.
+    root_store = LocalArtifactStore(tmp_path)
+    overlap = merge_shard_outputs(
+        [root_store, shard_a],
+        dataset="pathmnist",
+        expected_arms=ALL_ARMS,
+        expected_sample_sizes=sample_sizes,
+        expected_seeds=(0, 1, 2, 3, 4),
+    )
+    assert overlap.duplicate_identical_ids == ()
+    assert len(overlap.runs) == 50
+
+    with pytest.raises(ValueError, match="duplicates"):
+        merge_shard_outputs(
+            [shard_a],
+            dataset="pathmnist",
+            expected_arms=("Looped", "Looped"),
+            expected_sample_sizes=(450,),
+            expected_seeds=(0,),
+        )
+
+
+def test_merge_shard_outputs_deduplicates_identical_and_detects_conflicts(tmp_path: Path) -> None:
+    shard_a = LocalArtifactStore(tmp_path / "shard_a")
+    shard_b = LocalArtifactStore(tmp_path / "shard_b")
+
+    same = _make_run_result(arm="Looped", sample_size=450, seed=0, ema_test_acc=0.80)
+    shard_a.save_metrics(same.run_id, same.to_dict())
+    shard_b.save_metrics(same.run_id, same.to_dict())
+
+    dup_only = merge_shard_outputs(
+        [shard_a, shard_b],
+        dataset="pathmnist",
+        expected_arms=("Looped", "Distinct"),
+        expected_sample_sizes=(450,),
+        expected_seeds=(0, 1),
+    )
+    assert len(dup_only.runs) == 1
+    assert dup_only.duplicate_identical_ids == ("pathmnist__Looped__n450__s0",)
+    assert dup_only.conflicts == ()
+    assert dup_only.missing_run_ids == (
+        "pathmnist__Distinct__n450__s0",
+        "pathmnist__Distinct__n450__s1",
+        "pathmnist__Looped__n450__s1",
+    )
+
+    conflict_a = _make_run_result(arm="Distinct", sample_size=450, seed=1, ema_test_acc=0.70)
+    conflict_b = _make_run_result(arm="Distinct", sample_size=450, seed=1, ema_test_acc=0.75)
+    shard_a.save_metrics(conflict_a.run_id, conflict_a.to_dict())
+    shard_b.save_metrics(conflict_b.run_id, conflict_b.to_dict())
+
+    with pytest.raises(ShardMergeConflictError) as exc_info:
+        merge_shard_outputs(
+            [shard_a, shard_b],
+            dataset="pathmnist",
+            expected_arms=("Looped", "Distinct"),
+            expected_sample_sizes=(450,),
+            expected_seeds=(0, 1),
+        )
+    assert len(exc_info.value.conflicts) == 1
+    conflict = exc_info.value.conflicts[0]
+    assert conflict.artifact_kind == "metrics"
+    assert conflict.artifact_id == "pathmnist__Distinct__n450__s1"
+    assert conflict.differing_fields == ("ema_test_acc",)
+
+
+def test_merge_shard_outputs_filters_probes_and_flags_key_conflicts(tmp_path: Path) -> None:
+    shard_a = LocalArtifactStore(tmp_path / "shard_a")
+    shard_b = LocalArtifactStore(tmp_path / "shard_b")
+    preds_a, _ = _make_prediction_pair(n11=2, n10=1, n01=1, n00=0)
+
+    test_ema = _make_probe_result(
+        arm="Looped",
+        sample_size=450,
+        seed=0,
+        predictions=tuple(preds_a),
+        target_split="test",
+        use_ema=True,
+    )
+    val_ema = _make_probe_result(
+        arm="Looped",
+        sample_size=450,
+        seed=0,
+        predictions=tuple(preds_a),
+        target_split="val",
+        use_ema=True,
+    )
+    test_online = _make_probe_result(
+        arm="Looped",
+        sample_size=450,
+        seed=0,
+        predictions=tuple(preds_a),
+        target_split="test",
+        use_ema=False,
+    )
+    shard_a.save_probe(test_ema.probe_id, test_ema.to_dict())
+    shard_a.save_probe(val_ema.probe_id, val_ema.to_dict())
+    shard_a.save_probe(test_online.probe_id, test_online.to_dict())
+
+    merged = merge_shard_outputs(
+        [shard_a],
+        dataset="pathmnist",
+        probe_target_split="test",
+        probe_use_ema=True,
+        expected_arms=("Looped",),
+        expected_sample_sizes=(450,),
+        expected_seeds=(0,),
+    )
+    assert [probe.probe_id for probe in merged.probes] == [test_ema.probe_id]
+
+    duplicate_custom = _make_probe_result(
+        arm="Looped",
+        sample_size=450,
+        seed=0,
+        predictions=tuple(preds_a),
+        target_split="test",
+        use_ema=True,
+        probe_id_override="custom__looped__copy",
+    )
+    shard_b.save_probe(duplicate_custom.probe_id, duplicate_custom.to_dict())
+    with pytest.raises(ShardMergeConflictError, match="key conflict"):
+        merge_shard_outputs(
+            [shard_a, shard_b],
+            dataset="pathmnist",
+            probe_target_split="test",
+            probe_use_ema=True,
+            expected_arms=("Looped",),
+            expected_sample_sizes=(450,),
+            expected_seeds=(0,),
+        )
+
+
+def test_merge_shard_outputs_rejects_nonfinite_json_and_stem_mismatch(tmp_path: Path) -> None:
+    bad_nan_dir = tmp_path / "bad_nan"
+    run = _make_run_result(arm="Looped", sample_size=450, seed=0)
+    payload = run.to_dict()
+    payload["ema_test_acc"] = float("nan")
+    _write_raw_json(bad_nan_dir / "metrics" / f"{run.run_id}.json", payload)
+
+    with pytest.raises(ValueError, match="non-finite"):
+        merge_shard_outputs([LocalArtifactStore(bad_nan_dir)], dataset="pathmnist")
+
+    bad_stem_dir = tmp_path / "bad_stem"
+    _write_raw_json(bad_stem_dir / "metrics" / "wrong_name.json", run.to_dict())
+    with pytest.raises(ValueError, match="mismatch"):
+        merge_shard_outputs([LocalArtifactStore(bad_stem_dir)], dataset="pathmnist")
 
 
 def test_compute_paired_ci_matches_exact_analytical_student_t_literals() -> None:
@@ -287,13 +441,14 @@ def test_compute_paired_ci_validates_inputs() -> None:
 
 def test_compute_mcnemar_test_matches_exact_binomial_reference_literals() -> None:
     preds_a, preds_b = _make_prediction_pair(n11=20, n10=10, n01=2, n00=8)
-    # Reverse order of b to verify alignment by index.
     result = compute_mcnemar_test(
         preds_a,
         list(reversed(preds_b)),
-        model_a="Looped",
-        model_b="Distinct",
+        arm_a="Looped",
+        arm_b="Distinct",
     )
+    assert result.arm_a == "Looped"
+    assert result.arm_b == "Distinct"
     assert result.total_images == 40
     assert result.both_correct == 20
     assert result.a_only_correct == 10
@@ -304,6 +459,8 @@ def test_compute_mcnemar_test_matches_exact_binomial_reference_literals() -> Non
     assert result.acc_b == pytest.approx(0.55, abs=1e-12)
     assert result.diff_pp == pytest.approx(20.0, abs=1e-12)
     assert result.exact_p_value == pytest.approx(79.0 / 2048.0, abs=1e-12)
+    assert sum(entry.a_only_correct for entry in result.per_class_discordance) == 10
+    assert sum(entry.b_only_correct for entry in result.per_class_discordance) == 2
 
     tie_a, tie_b = _make_prediction_pair(n11=5, n10=5, n01=5, n00=5)
     assert compute_mcnemar_test(tie_a, tie_b).exact_p_value == 1.0
@@ -319,7 +476,7 @@ def test_compute_mcnemar_test_matches_exact_binomial_reference_literals() -> Non
     large_a, large_b = _make_prediction_pair(n11=100, n10=800, n01=700, n00=100)
     res_ab = compute_mcnemar_test(large_a, large_b)
     res_ba = compute_mcnemar_test(large_b, large_a)
-    assert 0.0 < res_ab.exact_p_value < 0.02
+    assert res_ab.exact_p_value == pytest.approx(0.0105592554667115, abs=1e-12)
     assert res_ab.exact_p_value == pytest.approx(res_ba.exact_p_value, abs=1e-12)
 
 
@@ -365,10 +522,6 @@ def _build_runs_from_acc_map(
 def test_evaluate_hypotheses_covers_all_verdict_states() -> None:
     confirmed_runs = _build_runs_from_acc_map(
         {
-            # Delta(450) = [+5, +5.5, +6, +5.2, +5.8]; Delta(89996) = [-2, -2.1, -1.9, -2.2, -1.8]
-            # H1 diff = [+7, +7.6, +7.9, +7.4, +7.6] -> CI well above 2.0 pp
-            # H2 Delta(89996) -> CI well below 0.0 pp
-            # H3 Looped(450) vs Narrow(+4..+4.4) and Short(+6..+6.4) -> both CIs > 0.0
             ("Looped", 450): (75.0, 75.5, 76.0, 75.2, 75.8),
             ("Distinct", 450): (70.0, 70.0, 70.0, 70.0, 70.0),
             ("Narrow", 450): (71.0, 71.3, 71.7, 71.0, 71.5),
@@ -381,13 +534,10 @@ def test_evaluate_hypotheses_covers_all_verdict_states() -> None:
     assert verdicts_confirmed["H1"].verdict == "confirmed"
     assert verdicts_confirmed["H2"].verdict == "confirmed"
     assert verdicts_confirmed["H3"].verdict == "confirmed"
+    assert "full Sample Size" in verdicts_confirmed["H2"].statement
 
     refuted_runs = _build_runs_from_acc_map(
         {
-            # Delta(450) ~ -1.0 pp; Delta(89996) ~ +1.5 pp
-            # H1 diff ~ -2.5 pp -> CI upper < 2.0 pp -> refuted
-            # H2 Delta(89996) ~ +1.5 pp -> CI lower >= 0.0 -> refuted
-            # H3 Looped vs Narrow ~ -2.0 pp, Looped vs Short ~ -1.0 pp -> refuted
             ("Looped", 450): (69.0, 69.2, 68.8, 69.1, 68.9),
             ("Distinct", 450): (70.0, 70.0, 70.0, 70.0, 70.0),
             ("Narrow", 450): (71.0, 71.1, 70.9, 71.2, 70.8),
@@ -403,7 +553,6 @@ def test_evaluate_hypotheses_covers_all_verdict_states() -> None:
 
     inconclusive_runs = _build_runs_from_acc_map(
         {
-            # High spread crossing threshold for H1 (2.0), 0.0 for H2, and 0.0 for H3.
             ("Looped", 450): (68.0, 76.0, 70.0, 75.0, 71.0),
             ("Distinct", 450): (70.0, 70.0, 70.0, 70.0, 70.0),
             ("Narrow", 450): (70.0, 71.0, 71.0, 71.0, 70.0),
@@ -418,8 +567,7 @@ def test_evaluate_hypotheses_covers_all_verdict_states() -> None:
     assert verdicts_inc["H3"].verdict == "inconclusive"
 
 
-def test_evaluate_hypotheses_h3_conjunction_and_insufficient_seeds() -> None:
-    # Refuted by Narrow only (Short is strongly positive).
+def test_evaluate_hypotheses_h3_conjunction_partial_bounds_and_single_seed() -> None:
     narrow_kills_h3 = _build_runs_from_acc_map(
         {
             ("Looped", 450): (72.0, 72.1, 71.9, 72.0, 72.2),
@@ -429,7 +577,6 @@ def test_evaluate_hypotheses_h3_conjunction_and_insufficient_seeds() -> None:
     )
     assert evaluate_hypotheses(narrow_kills_h3, dataset="pathmnist")["H3"].verdict == "refuted"
 
-    # Refuted by Short only (Narrow is strongly positive).
     short_kills_h3 = _build_runs_from_acc_map(
         {
             ("Looped", 450): (72.0, 72.1, 71.9, 72.0, 72.2),
@@ -439,7 +586,6 @@ def test_evaluate_hypotheses_h3_conjunction_and_insufficient_seeds() -> None:
     )
     assert evaluate_hypotheses(short_kills_h3, dataset="pathmnist")["H3"].verdict == "refuted"
 
-    # One confirmed (Narrow) and one inconclusive (Short) -> overall inconclusive.
     mixed_h3 = _build_runs_from_acc_map(
         {
             ("Looped", 450): (70.0, 74.0, 70.0, 74.0, 72.0),
@@ -449,7 +595,23 @@ def test_evaluate_hypotheses_h3_conjunction_and_insufficient_seeds() -> None:
     )
     assert evaluate_hypotheses(mixed_h3, dataset="pathmnist")["H3"].verdict == "inconclusive"
 
-    # Single seed cannot form a paired CI -> all three inconclusive with None comparisons.
+    # Passing scarce_sample_size=450 on partial (450, 9000) keeps default full_n=89996.
+    partial_pathmnist = _build_runs_from_acc_map(
+        {
+            ("Looped", 450): (75.0, 75.5, 76.0, 75.2, 75.8),
+            ("Distinct", 450): (70.0, 70.0, 70.0, 70.0, 70.0),
+            ("Looped", 9000): (80.0, 79.9, 80.1, 79.8, 80.2),
+            ("Distinct", 9000): (85.0, 85.0, 85.0, 85.0, 85.0),
+        }
+    )
+    partial_verdicts = evaluate_hypotheses(
+        partial_pathmnist,
+        dataset="pathmnist",
+        scarce_sample_size=450,
+    )
+    assert partial_verdicts["H1"].verdict == "inconclusive"
+    assert partial_verdicts["H2"].verdict == "inconclusive"
+
     one_seed = _build_runs_from_acc_map(
         {
             ("Looped", 450): (80.0,),
@@ -470,82 +632,11 @@ def test_evaluate_hypotheses_h3_conjunction_and_insufficient_seeds() -> None:
     assert verdicts_one["H3"].comparisons["looped_minus_narrow_scarce"] is None
 
 
-def _make_probe_result(
-    *,
-    dataset: str = "pathmnist",
-    arm: str = "Looped",
-    sample_size: int = 450,
-    seed: int = 0,
-    predictions: tuple[PerImagePrediction, ...],
-    stage3_passes: int = 6,
-    early_exit_offset: float = 0.0,
-) -> ProbeResult:
-    run = _make_run_result(dataset=dataset, arm=arm, sample_size=sample_size, seed=seed)
-    probe_id = f"{run.run_id}__test__ema"
-    early_exit = tuple(
-        EarlyExitPassMetrics(
-            pass_number=p,
-            accuracy=min(0.95, 0.55 + 0.05 * p + early_exit_offset),
-            loss=max(0.1, 1.2 - 0.1 * p),
-        )
-        for p in range(1, stage3_passes + 1)
-    )
-    cosines = tuple(0.3 + 0.05 * i for i in range(max(0, stage3_passes - 1)))
-    norms = tuple(1.5 - 0.1 * i for i in range(stage3_passes))
-    calibration = CalibrationMetrics(
-        fitted_temperature=1.35 if arm == "Looped" else 1.55,
-        num_bins=15,
-        val_nll_before=0.52,
-        val_nll_after=0.44,
-        val_ece_before=0.09,
-        val_ece_after=0.03,
-        target_nll_before=0.55,
-        target_nll_after=0.46,
-        target_ece_before=0.11 if arm == "Looped" else 0.14,
-        target_ece_after=0.04 if arm == "Looped" else 0.06,
-    )
-    curve = (
-        PassCountPoint(
-            passes=stage3_passes,
-            residual_multiplier=1.0,
-            spatial_policy="shared",
-            accuracy=early_exit[-1].accuracy,
-            loss=early_exit[-1].loss,
-        ),
-    )
-    return ProbeResult(
-        probe_id=probe_id,
-        run_id=run.run_id,
-        dataset=dataset,
-        arm=arm,
-        sample_size=sample_size,
-        seed=seed,
-        residual_scale="1.0",
-        target_split="test",
-        use_ema=True,
-        stage3_passes=stage3_passes,
-        stage3_residual_multiplier=1.0,
-        target_accuracy=early_exit[-1].accuracy,
-        target_loss=early_exit[-1].loss,
-        trajectory=TrajectoryMetrics(
-            stage3_passes=stage3_passes,
-            early_exit=early_exit,
-            consecutive_cosines=cosines,
-            residual_norms=norms,
-            straightness=0.82 if arm == "Looped" else 0.65,
-        ),
-        extra_pass_curve=curve,
-        euler_refinement_curve=curve,
-        calibration=calibration,
-        predictions=predictions,
-        wall_seconds=1.2,
-        config=run.config,
-    )
-
-
-def _populate_full_synthetic_shards(tmp_path: Path) -> tuple[Path, Path]:
-    shard_a = tmp_path / "shard_a"
-    shard_b = tmp_path / "shard_b"
+def _populate_full_synthetic_shards(
+    tmp_path: Path,
+) -> tuple[LocalArtifactStore, LocalArtifactStore]:
+    shard_a = LocalArtifactStore(tmp_path / "shard_a")
+    shard_b = LocalArtifactStore(tmp_path / "shard_b")
     acc_table: dict[tuple[str, int], tuple[float, ...]] = {
         ("Looped", 450): (75.0, 75.4, 75.8, 75.2, 75.6),
         ("Looped-SpatialUntied", 450): (74.5, 74.9, 75.3, 74.8, 75.1),
@@ -584,66 +675,66 @@ def _populate_full_synthetic_shards(tmp_path: Path) -> tuple[Path, Path]:
                 param_count=param_map[arm],
                 flops_per_image=flops_map[arm],
             )
-            _write_json(target / "metrics" / f"{run.run_id}.json", run.to_dict())
+            target.save_metrics(run.run_id, run.to_dict())
 
     for size in (450, 89996):
-        preds_looped, preds_distinct = _make_prediction_pair(
-            n11=20,
-            n10=10 if size == 450 else 3,
-            n01=2 if size == 450 else 11,
-            n00=8,
-        )
-        probe_looped = _make_probe_result(
-            arm="Looped",
-            sample_size=size,
-            seed=0,
-            predictions=tuple(preds_looped),
-            stage3_passes=6,
-            early_exit_offset=0.05 if size == 89996 else 0.0,
-        )
-        probe_distinct = _make_probe_result(
-            arm="Distinct",
-            sample_size=size,
-            seed=0,
-            predictions=tuple(preds_distinct),
-            stage3_passes=1,
-            early_exit_offset=0.08 if size == 89996 else 0.02,
-        )
-        _write_json(
-            shard_a / "probes" / f"{probe_looped.probe_id}.json",
-            probe_looped.to_dict(),
-        )
-        _write_json(
-            shard_a / "probes" / f"{probe_distinct.probe_id}.json",
-            probe_distinct.to_dict(),
-        )
+        for seed in (0, 1):
+            preds_looped, preds_distinct = _make_prediction_pair(
+                n11=20,
+                n10=10 if size == 450 else 3,
+                n01=2 if size == 450 else 11,
+                n00=8,
+            )
+            probe_looped = _make_probe_result(
+                arm="Looped",
+                sample_size=size,
+                seed=seed,
+                predictions=tuple(preds_looped),
+                stage3_passes=6,
+                early_exit_offset=0.05 if size == 89996 else 0.0,
+            )
+            probe_distinct = _make_probe_result(
+                arm="Distinct",
+                sample_size=size,
+                seed=seed,
+                predictions=tuple(preds_distinct),
+                stage3_passes=1,
+                early_exit_offset=0.08 if size == 89996 else 0.02,
+            )
+            target = shard_a if seed == 0 else shard_b
+            target.save_probe(probe_looped.probe_id, probe_looped.to_dict())
+            target.save_probe(probe_distinct.probe_id, probe_distinct.to_dict())
 
     return shard_a, shard_b
 
 
-def test_analysis_cli_generates_verified_figures_tables_and_verdicts(
+def test_analysis_cli_generates_lightweight_json_and_verified_artifacts(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     shard_a, shard_b = _populate_full_synthetic_shards(tmp_path)
-    out_dir = tmp_path / "analysis_out"
+    out_store = LocalArtifactStore(tmp_path / "analysis_out")
 
     start = time.monotonic()
-    code = analysis_main(
-        [
-            "--shard-dirs",
-            str(shard_a),
-            str(shard_b),
-            "--output-dir",
-            str(out_dir),
-            "--dataset",
-            "pathmnist",
-            "--sample-sizes",
-            "450,89996",
-            "--seeds",
-            "0,1,2,3,4",
-        ]
-    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        code = analysis_main(
+            [
+                "--shard-dirs",
+                str(shard_a.root),
+                str(shard_b.root),
+                "--output-dir",
+                str(out_store.root),
+                "--dataset",
+                "pathmnist",
+                "--sample-sizes",
+                "450,89996",
+                "--seeds",
+                "0,1,2,3,4",
+            ],
+            shard_stores=[shard_a, shard_b],
+            output_store=out_store,
+        )
     elapsed = time.monotonic() - start
     assert code == 0
     assert elapsed < 10.0
@@ -654,7 +745,12 @@ def test_analysis_cli_generates_verified_figures_tables_and_verdicts(
     assert payload["hypotheses"]["H2"]["verdict"] == "confirmed"
     assert payload["hypotheses"]["H3"]["verdict"] == "confirmed"
     assert payload["merged"]["missing_run_ids"] == []
-    assert len(payload["mcnemar_results"]) == 2
+    assert len(payload["mcnemar_results"]) == 4
+    # Raw per-image predictions are omitted from lightweight summary JSON.
+    for probe_summary in payload["merged"]["probes"]:
+        assert "predictions" not in probe_summary
+        expected_count = 40 if probe_summary["sample_size"] == 450 else 42
+        assert probe_summary["num_predictions"] == expected_count
 
     expected_pngs = (
         "sample_size_curves.png",
@@ -686,35 +782,72 @@ def test_analysis_cli_generates_verified_figures_tables_and_verdicts(
         encoding="utf-8", newline=""
     ) as handle:
         mcnemar_rows = list(csv.DictReader(handle))
-    assert len(mcnemar_rows) == 2
+    assert len(mcnemar_rows) == 4
 
     report_md = Path(payload["generated_files"]["analysis_report.md"]).read_text(encoding="utf-8")
     assert "confirmed" in report_md
     assert "Sample Size" in report_md
     assert "Probe" in report_md
+    assert "| Split | Weights |" in report_md
     for forbidden in ("\u2014", "\u2013", "\u2018", "\u2019", "\u201c", "\u201d"):
         assert forbidden not in report_md
 
     summary_json_path = Path(payload["generated_files"]["analysis_summary.json"])
-    assert summary_json_path.is_file()
     summary_json = json.loads(summary_json_path.read_text(encoding="utf-8"))
     assert summary_json["hypotheses"]["H1"]["verdict"] == "confirmed"
+    assert summary_json["generated_files"]["analysis_summary.json"] == str(summary_json_path)
 
 
-def test_run_analysis_metrics_only_and_cli_conflict_exit_code(
+def test_single_pass_probes_and_uniform_matrix_render_without_warnings(tmp_path: Path) -> None:
+    shard = LocalArtifactStore(tmp_path / "shard")
+    preds_a, preds_b = _make_prediction_pair(n11=5, n10=5, n01=5, n00=5)
+    for arm, preds in (("Distinct", preds_a), ("Narrow", preds_b)):
+        run = _make_run_result(arm=arm, sample_size=450, seed=0, ema_test_acc=0.50)
+        shard.save_metrics(run.run_id, run.to_dict())
+        probe = _make_probe_result(
+            arm=arm,
+            sample_size=450,
+            seed=0,
+            predictions=tuple(preds),
+            stage3_passes=1,
+        )
+        shard.save_probe(probe.probe_id, probe.to_dict())
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        report = run_analysis(
+            [shard],
+            LocalArtifactStore(tmp_path / "out"),
+            AnalysisConfig(
+                dataset="pathmnist",
+                expected_arms=("Distinct", "Narrow"),
+                expected_sample_sizes=(450,),
+                expected_seeds=(0,),
+            ),
+        )
+    for png_name in (
+        "sample_size_curves.png",
+        "probe_early_exit_and_cosine.png",
+        "probe_calibration_curves.png",
+        "probe_paired_error_grid.png",
+    ):
+        assert Path(report.generated_files[png_name]).read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_run_analysis_metrics_only_and_cli_error_exit_codes(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    shard_a = tmp_path / "shard_a"
-    shard_b = tmp_path / "shard_b"
+    shard_a = LocalArtifactStore(tmp_path / "shard_a")
+    shard_b = LocalArtifactStore(tmp_path / "shard_b")
     run_a = _make_run_result(arm="Looped", sample_size=450, seed=0, ema_test_acc=0.75)
     run_b = _make_run_result(arm="Distinct", sample_size=450, seed=0, ema_test_acc=0.70)
-    _write_json(shard_a / "metrics" / f"{run_a.run_id}.json", run_a.to_dict())
-    _write_json(shard_b / "metrics" / f"{run_b.run_id}.json", run_b.to_dict())
+    shard_a.save_metrics(run_a.run_id, run_a.to_dict())
+    shard_b.save_metrics(run_b.run_id, run_b.to_dict())
 
     report = run_analysis(
         [shard_a, shard_b],
-        tmp_path / "out_metrics_only",
+        LocalArtifactStore(tmp_path / "out_metrics_only"),
         AnalysisConfig(
             dataset="pathmnist",
             expected_arms=("Looped", "Distinct"),
@@ -724,18 +857,14 @@ def test_run_analysis_metrics_only_and_cli_conflict_exit_code(
     )
     assert "sample_size_curves.png" in report.generated_files
     assert "probe_early_exit_and_cosine.png" not in report.generated_files
-    assert Path(report.generated_files["sample_size_curves.png"]).read_bytes().startswith(
-        b"\x89PNG\r\n\x1a\n"
-    )
 
     conflict = _make_run_result(arm="Looped", sample_size=450, seed=0, ema_test_acc=0.82)
-    _write_json(shard_b / "metrics" / f"{conflict.run_id}.json", conflict.to_dict())
-
+    shard_b.save_metrics(conflict.run_id, conflict.to_dict())
     fail_code = analysis_main(
         [
             "--shard-dirs",
-            str(shard_a),
-            str(shard_b),
+            str(shard_a.root),
+            str(shard_b.root),
             "--output-dir",
             str(tmp_path / "out_fail"),
             "--dataset",
@@ -751,22 +880,24 @@ def test_run_analysis_metrics_only_and_cli_conflict_exit_code(
     assert fail_code == 2
     assert "conflict" in capsys.readouterr().err.lower()
 
-    ok_code = analysis_main(
+    # Malformed metrics JSON missing required keys exits cleanly with status 2.
+    bad_dir = tmp_path / "malformed"
+    _write_raw_json(bad_dir / "metrics" / "incomplete.json", {"run_id": "incomplete"})
+    bad_code = analysis_main(
         [
             "--shard-dirs",
-            str(shard_a),
-            str(shard_b),
+            str(bad_dir),
             "--output-dir",
-            str(tmp_path / "out_allow"),
+            str(tmp_path / "out_bad"),
             "--dataset",
             "pathmnist",
             "--arms",
-            "Looped,Distinct",
+            "Looped",
             "--sample-sizes",
             "450",
             "--seeds",
             "0",
-            "--allow-conflicts",
         ]
     )
-    assert ok_code == 0
+    assert bad_code == 2
+    assert "invalid metrics JSON" in capsys.readouterr().err

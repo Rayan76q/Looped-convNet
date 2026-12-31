@@ -9,7 +9,7 @@ from typing import Any, BinaryIO, cast
 import torch
 
 from looped_convnext.adapters._atomic import atomic_write
-from looped_convnext.types import validate_safe_artifact_id
+from looped_convnext.types import StoredJsonRecord, validate_safe_artifact_id
 
 
 def _reject_nonfinite_json_constant(token: str) -> Any:
@@ -30,6 +30,34 @@ def _read_json_object(path: Path, *, label: str) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ValueError(f"{label} must contain a JSON object")
     return cast(dict[str, Any], data)
+
+
+def _is_visible_json(path: Path, root: Path) -> bool:
+    if not path.is_file() or path.suffix != ".json" or path.name.startswith("."):
+        return False
+    rel_parts = path.relative_to(root).parts
+    return not any(part.startswith(".") for part in rel_parts)
+
+
+def _discover_json_files(
+    root: Path,
+    *,
+    subdir_name: str,
+    allow_direct_subdir_root: bool = False,
+) -> list[Path]:
+    if not root.is_dir():
+        raise FileNotFoundError(f"artifact directory does not exist: {root}")
+    direct_sub = root / subdir_name
+    if direct_sub.is_dir():
+        candidates = direct_sub.glob("*.json")
+    elif allow_direct_subdir_root and root.name == subdir_name:
+        candidates = root.glob("*.json")
+    else:
+        candidates = root.rglob(f"{subdir_name}/*.json")
+    resolved = {
+        path.resolve() for path in candidates if _is_visible_json(path, root)
+    }
+    return sorted(resolved)
 
 
 class LocalArtifactStore:
@@ -97,3 +125,39 @@ class LocalArtifactStore:
 
     def load_probe(self, probe_id: str) -> dict[str, Any]:
         return _read_json_object(self.probe_path(probe_id), label=f"probe {probe_id!r}")
+
+    def list_metrics_records(self) -> tuple[StoredJsonRecord, ...]:
+        paths = _discover_json_files(self.root.resolve(), subdir_name="metrics")
+        return tuple(
+            StoredJsonRecord(
+                artifact_id=path.stem,
+                source=str(path),
+                payload=_read_json_object(path, label=f"metrics file {path}"),
+            )
+            for path in paths
+        )
+
+    def list_probe_records(self) -> tuple[StoredJsonRecord, ...]:
+        paths = _discover_json_files(
+            self.root.resolve(),
+            subdir_name="probes",
+            allow_direct_subdir_root=True,
+        )
+        return tuple(
+            StoredJsonRecord(
+                artifact_id=path.stem,
+                source=str(path),
+                payload=_read_json_object(path, label=f"probe file {path}"),
+            )
+            for path in paths
+        )
+
+    def save_analysis_file(self, filename: str, data: bytes) -> str:
+        safe_name = validate_safe_artifact_id(filename, label="analysis filename")
+        target = self.root / safe_name
+
+        def _write(handle: BinaryIO) -> None:
+            handle.write(data)
+
+        atomic_write(target, _write)
+        return str(target)

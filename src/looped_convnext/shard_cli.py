@@ -9,6 +9,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from looped_convnext._cli_utils import parse_csv_ints as _parse_csv_ints
+from looped_convnext._cli_utils import parse_csv_strings as _parse_csv_strings
 from looped_convnext.adapters.datasets import CIFAR10Adapter, PathMNISTAdapter
 from looped_convnext.adapters.local_store import LocalArtifactStore
 from looped_convnext.adapters.synthetic_dataset import SyntheticDatasetAdapter
@@ -34,26 +36,6 @@ from looped_convnext.types import (
     ResidualScaleMode,
     RunMode,
 )
-
-
-def _parse_csv_strings(raw: str, *, field_name: str) -> tuple[str, ...]:
-    if not raw or not raw.strip():
-        raise ValueError(f"{field_name} must be non-empty")
-    parts = [part.strip() for part in raw.split(",")]
-    if any(not part for part in parts):
-        raise ValueError(f"{field_name} contains an empty entry: {raw!r}")
-    return tuple(parts)
-
-
-def _parse_csv_ints(raw: str, *, field_name: str) -> tuple[int, ...]:
-    parts = _parse_csv_strings(raw, field_name=field_name)
-    values: list[int] = []
-    for part in parts:
-        try:
-            values.append(int(part))
-        except ValueError as exc:
-            raise ValueError(f"{field_name} entries must be integers, got {part!r}") from exc
-    return tuple(values)
 
 
 def _parse_csv_floats(raw: str, *, field_name: str) -> tuple[float, ...]:

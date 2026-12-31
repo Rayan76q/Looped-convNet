@@ -4,79 +4,125 @@ from __future__ import annotations
 
 import json
 import math
-import os
-import tempfile
+from collections import defaultdict
 from collections.abc import Sequence
-from dataclasses import dataclass
-from pathlib import Path
-from typing import Any, Literal, cast
+from dataclasses import dataclass, replace
+from typing import Any, Generic, Literal, TypeVar
 
-from looped_convnext.probes import PerImagePrediction, ProbeResult, ProbeTargetSplit
+from looped_convnext.probes import (
+    VALID_PROBE_TARGET_SPLITS,
+    PerImagePrediction,
+    ProbeResult,
+    ProbeTargetSplit,
+)
 from looped_convnext.shard_runner import (
     CIFAR10_SWEEP_SAMPLE_SIZES,
     DEFAULT_SWEEP_ARMS,
     PATHMNIST_SWEEP_SAMPLE_SIZES,
 )
 from looped_convnext.types import (
-    VALID_RUN_MODES,
-    RunMode,
+    ArtifactStore,
     RunResult,
+    format_run_id,
     normalize_seeds,
     require_finite,
 )
 
 Verdict = Literal["confirmed", "refuted", "inconclusive"]
-AccuracyMetric = Literal["ema_test_acc", "test_acc", "ema_val_acc", "val_acc"]
+AccuracyMetric = Literal["ema_test_acc", "test_acc"]
 ArtifactKind = Literal["metrics", "probe"]
+HypothesisId = Literal["H1", "H2", "H3"]
 
-VALID_ACCURACY_METRICS: tuple[AccuracyMetric, ...] = (
-    "ema_test_acc",
-    "test_acc",
-    "ema_val_acc",
-    "val_acc",
-)
+VALID_ACCURACY_METRICS: tuple[AccuracyMetric, ...] = ("ema_test_acc", "test_acc")
 DEFAULT_SWEEP_SEEDS: tuple[int, ...] = (0, 1, 2, 3, 4)
 
+_STANDARD_MCNEMAR_PAIRS: tuple[tuple[str, str], ...] = (
+    ("Looped", "Distinct"),
+    ("Looped", "Narrow"),
+    ("Looped", "Short"),
+    ("Looped-SpatialUntied", "Looped"),
+)
 
-def _write_bytes_atomic(path: Path, data: bytes) -> None:
-    """Write bytes to path via temp file, fsync, and atomic replace."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.stem}.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_name, path)
-    except BaseException:
-        if os.path.exists(tmp_name):
-            os.unlink(tmp_name)
-        raise
+_T = TypeVar("_T")
 
 
-def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
-    """Serialize payload as deterministic finite JSON and write atomically."""
-    encoded = (json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n").encode(
-        "utf-8"
-    )
-    _write_bytes_atomic(path, encoded)
+@dataclass(frozen=True)
+class _SeenArtifact(Generic[_T]):
+    item: _T
+    payload: dict[str, Any]
+    source: str
 
 
-def _reject_nonfinite_json_constant(token: str) -> Any:
-    raise ValueError(f"non-finite JSON constant is not allowed: {token!r}")
+@dataclass(frozen=True)
+class _ProbeGroupKey:
+    dataset: str
+    sample_size: int
+    seed: int
+    target_split: ProbeTargetSplit
+    use_ema: bool
 
 
-def _read_json_object(path: Path, *, label: str) -> dict[str, Any]:
-    with path.open("r", encoding="utf-8") as handle:
-        data = json.load(handle, parse_constant=_reject_nonfinite_json_constant)
-    if not isinstance(data, dict):
-        raise ValueError(f"{label} must contain a JSON object")
-    return cast(dict[str, Any], data)
+@dataclass(frozen=True)
+class _ProbeLogicalKey:
+    group: _ProbeGroupKey
+    arm: str
+
+
+def _validate_confidence(confidence: float, *, name: str = "confidence") -> float:
+    if not math.isfinite(confidence) or not 0.0 < confidence < 1.0:
+        raise ValueError(f"{name} must be strictly in (0, 1), got {confidence!r}")
+    return confidence
+
+
+def _validate_sample_size_bounds(
+    scarce_sample_size: int | None,
+    full_sample_size: int | None,
+) -> None:
+    if scarce_sample_size is not None and scarce_sample_size <= 0:
+        raise ValueError(f"scarce_sample_size must be positive, got {scarce_sample_size}")
+    if full_sample_size is not None and full_sample_size <= 0:
+        raise ValueError(f"full_sample_size must be positive, got {full_sample_size}")
+    if (
+        scarce_sample_size is not None
+        and full_sample_size is not None
+        and scarce_sample_size >= full_sample_size
+    ):
+        raise ValueError(
+            f"scarce_sample_size ({scarce_sample_size}) must be smaller than "
+            f"full_sample_size ({full_sample_size})"
+        )
+
+
+def _validate_expected_arms(arms: Sequence[str] | None) -> tuple[str, ...]:
+    if arms is None:
+        return DEFAULT_SWEEP_ARMS
+    resolved = tuple(arms)
+    if not resolved:
+        raise ValueError("expected_arms must be non-empty")
+    if any(not arm or arm != arm.strip() for arm in resolved):
+        raise ValueError(f"expected_arms entries must be non-empty trimmed strings: {resolved!r}")
+    if len(set(resolved)) != len(resolved):
+        raise ValueError(f"expected_arms must not contain duplicates: {resolved!r}")
+    return resolved
+
+
+def _validate_expected_sample_sizes(sizes: Sequence[int] | None) -> tuple[int, ...] | None:
+    if sizes is None:
+        return None
+    resolved = tuple(sizes)
+    if not resolved:
+        raise ValueError("expected_sample_sizes must be non-empty")
+    for size in resolved:
+        if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+            raise ValueError(f"expected_sample_sizes entries must be positive ints, got {size!r}")
+    if len(set(resolved)) != len(resolved):
+        raise ValueError(f"expected_sample_sizes must not contain duplicates: {resolved!r}")
+    return tuple(sorted(resolved))
 
 
 @dataclass(frozen=True)
 class MergeConflict:
-    """Conflicting duplicate JSON artifact detected across Shard directories."""
+    """Conflicting duplicate JSON artifact detected across Shard stores."""
 
     artifact_kind: ArtifactKind
     artifact_id: str
@@ -96,7 +142,7 @@ class MergeConflict:
 
 
 class ShardMergeConflictError(ValueError):
-    """Raised when merging Shards encounters conflicting duplicate artifact IDs."""
+    """Raised when merging Shards encounters conflicting duplicate artifact IDs or keys."""
 
     def __init__(self, conflicts: Sequence[MergeConflict]) -> None:
         self.conflicts: tuple[MergeConflict, ...] = tuple(conflicts)
@@ -104,12 +150,19 @@ class ShardMergeConflictError(ValueError):
         super().__init__(f"conflicting duplicate artifacts found while merging Shards: {ids}")
 
 
+def _probe_summary_dict(probe: ProbeResult) -> dict[str, Any]:
+    """Serialize a ProbeResult without embedding raw per-image prediction arrays."""
+    payload = probe.to_dict()
+    predictions = payload.pop("predictions", ())
+    payload["num_predictions"] = len(predictions)
+    return payload
+
+
 @dataclass(frozen=True)
 class MergedShardDataset:
-    """Deterministic merged collection of Run metrics and Probe outputs across Shards."""
+    """Deterministic merged collection of Sweep Run metrics and filtered Probe outputs."""
 
     dataset: str
-    mode: RunMode
     runs: tuple[RunResult, ...]
     probes: tuple[ProbeResult, ...]
     expected_run_ids: tuple[str, ...]
@@ -119,12 +172,11 @@ class MergedShardDataset:
     conflicts: tuple[MergeConflict, ...]
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize this merged dataset to JSON-compatible primitives."""
+        """Serialize this merged dataset without embedding raw per-image predictions."""
         return {
             "dataset": self.dataset,
-            "mode": self.mode,
             "runs": [run.to_dict() for run in self.runs],
-            "probes": [probe.to_dict() for probe in self.probes],
+            "probes": [_probe_summary_dict(probe) for probe in self.probes],
             "expected_run_ids": list(self.expected_run_ids),
             "missing_run_ids": list(self.missing_run_ids),
             "unexpected_run_ids": list(self.unexpected_run_ids),
@@ -159,38 +211,6 @@ def _validate_probe_result_finite(probe: ProbeResult) -> None:
     )
 
 
-def _is_visible_json(path: Path, root: Path) -> bool:
-    if not path.is_file() or path.suffix != ".json" or path.name.startswith("."):
-        return False
-    rel_parts = path.relative_to(root).parts
-    return not any(part.startswith(".") for part in rel_parts)
-
-
-def _collect_artifact_files(
-    dirs: Sequence[Path],
-    *,
-    subdir_name: str,
-    allow_direct_json: bool = False,
-) -> list[Path]:
-    resolved_dirs = sorted({Path(directory).resolve() for directory in dirs})
-    for directory in resolved_dirs:
-        if not directory.is_dir():
-            raise FileNotFoundError(f"artifact directory does not exist: {directory}")
-
-    collected: list[Path] = []
-    for root in resolved_dirs:
-        direct_sub = root / subdir_name
-        if direct_sub.is_dir():
-            candidates = sorted(direct_sub.glob("*.json"))
-        else:
-            candidates = sorted(root.rglob(f"{subdir_name}/*.json"))
-            if allow_direct_json:
-                direct_json = sorted(root.glob("*.json"))
-                candidates = sorted(set(candidates) | set(direct_json))
-        collected.extend(path for path in candidates if _is_visible_json(path, root))
-    return sorted(collected)
-
-
 def _default_sample_sizes(
     dataset: str,
     runs: Sequence[RunResult],
@@ -199,8 +219,7 @@ def _default_sample_sizes(
         return PATHMNIST_SWEEP_SAMPLE_SIZES
     if dataset == "cifar10":
         return CIFAR10_SWEEP_SAMPLE_SIZES
-    discovered = sorted({run.sample_size for run in runs})
-    return tuple(discovered)
+    return tuple(sorted({run.sample_size for run in runs}))
 
 
 def _differing_dict_keys(left: dict[str, Any], right: dict[str, Any]) -> tuple[str, ...]:
@@ -209,70 +228,101 @@ def _differing_dict_keys(left: dict[str, Any], right: dict[str, Any]) -> tuple[s
 
 
 def _record_artifact(
-    seen: dict[str, tuple[Any, dict[str, Any], str]],
+    seen: dict[str, _SeenArtifact[_T]],
     *,
     kind: ArtifactKind,
     artifact_id: str,
-    item: Any,
+    item: _T,
     payload: dict[str, Any],
-    source: Path,
+    source: str,
     duplicate_identical: set[str],
     conflicts: list[MergeConflict],
 ) -> None:
-    if artifact_id not in seen:
-        seen[artifact_id] = (item, payload, str(source))
+    existing = seen.get(artifact_id)
+    if existing is None:
+        seen[artifact_id] = _SeenArtifact(item=item, payload=payload, source=source)
         return
-    _, existing_payload, existing_source = seen[artifact_id]
-    if existing_payload == payload:
+    if existing.payload == payload:
         duplicate_identical.add(artifact_id)
         return
     conflicts.append(
         MergeConflict(
             artifact_kind=kind,
             artifact_id=artifact_id,
-            source_a=existing_source,
-            source_b=str(source),
-            differing_fields=_differing_dict_keys(existing_payload, payload),
+            source_a=existing.source,
+            source_b=source,
+            differing_fields=_differing_dict_keys(existing.payload, payload),
         )
     )
 
 
+def _parse_run_record(artifact_id: str, source: str, payload: dict[str, Any]) -> RunResult:
+    try:
+        run = RunResult.from_dict(payload)
+    except (TypeError, KeyError, ValueError) as exc:
+        raise ValueError(f"invalid metrics JSON in {source}: {exc}") from exc
+    if artifact_id != run.run_id:
+        raise ValueError(
+            f"metrics filename stem mismatch: {artifact_id!r} does not match "
+            f"run_id {run.run_id!r}"
+        )
+    _validate_run_result_finite(run)
+    return run
+
+
+def _parse_probe_record(artifact_id: str, source: str, payload: dict[str, Any]) -> ProbeResult:
+    try:
+        probe = ProbeResult.from_dict(payload)
+    except (TypeError, KeyError, ValueError) as exc:
+        raise ValueError(f"invalid probe JSON in {source}: {exc}") from exc
+    if artifact_id != probe.probe_id:
+        raise ValueError(
+            f"probe filename stem mismatch: {artifact_id!r} does not match "
+            f"probe_id {probe.probe_id!r}"
+        )
+    _validate_probe_result_finite(probe)
+    return probe
+
+
 def merge_shard_outputs(
-    shard_dirs: Sequence[Path],
+    shard_stores: Sequence[ArtifactStore],
     *,
     dataset: str,
-    mode: RunMode = "sweep",
-    probe_dirs: Sequence[Path] | None = None,
+    probe_stores: Sequence[ArtifactStore] | None = None,
+    probe_target_split: ProbeTargetSplit = "test",
+    probe_use_ema: bool = True,
     expected_arms: Sequence[str] | None = None,
     expected_sample_sizes: Sequence[int] | None = None,
     expected_seeds: Sequence[int] = DEFAULT_SWEEP_SEEDS,
-    raise_on_conflict: bool = True,
 ) -> MergedShardDataset:
-    """Merge lightweight JSON metrics and Probe outputs across disjoint Shard directories."""
-    if not shard_dirs:
-        raise ValueError("shard_dirs must be non-empty")
+    """Merge lightweight Sweep JSON metrics and filtered Probes across Shard ArtifactStores."""
+    if not shard_stores:
+        raise ValueError("shard_stores must be non-empty")
     if not dataset:
         raise ValueError("dataset must be non-empty")
-    if mode not in VALID_RUN_MODES:
-        raise ValueError(f"mode must be 'pilot' or 'sweep', got {mode!r}")
+    if probe_target_split not in VALID_PROBE_TARGET_SPLITS:
+        raise ValueError(
+            f"probe_target_split must be 'val' or 'test', got {probe_target_split!r}"
+        )
+    arms = _validate_expected_arms(expected_arms)
+    validated_sizes = _validate_expected_sample_sizes(expected_sample_sizes)
     norm_seeds = normalize_seeds(expected_seeds)
 
-    seen_runs: dict[str, tuple[RunResult, dict[str, Any], str]] = {}
-    seen_probes: dict[str, tuple[ProbeResult, dict[str, Any], str]] = {}
+    seen_metrics_sources: set[str] = set()
+    seen_runs: dict[str, _SeenArtifact[RunResult]] = {}
     duplicate_identical: set[str] = set()
     conflicts: list[MergeConflict] = []
 
-    metrics_files = _collect_artifact_files(shard_dirs, subdir_name="metrics")
-    for path in metrics_files:
-        raw = _read_json_object(path, label=f"metrics file {path}")
-        run = RunResult.from_dict(raw)
-        if path.stem != run.run_id:
-            raise ValueError(
-                f"metrics filename stem mismatch: {path.name!r} does not match "
-                f"run_id {run.run_id!r}"
-            )
-        _validate_run_result_finite(run)
-        if run.dataset != dataset or run.mode != mode:
+    metrics_records = sorted(
+        (record for store in shard_stores for record in store.list_metrics_records()),
+        key=lambda rec: rec.source,
+    )
+    for record in metrics_records:
+        if record.source in seen_metrics_sources:
+            continue
+        seen_metrics_sources.add(record.source)
+        run = _parse_run_record(record.artifact_id, record.source, record.payload)
+        if run.dataset != dataset or run.mode != "sweep":
             continue
         _record_artifact(
             seen_runs,
@@ -280,75 +330,96 @@ def merge_shard_outputs(
             artifact_id=run.run_id,
             item=run,
             payload=run.to_dict(),
-            source=path,
+            source=record.source,
             duplicate_identical=duplicate_identical,
             conflicts=conflicts,
         )
 
-    probe_roots = probe_dirs if probe_dirs is not None else shard_dirs
-    probe_files = _collect_artifact_files(
-        probe_roots,
-        subdir_name="probes",
-        allow_direct_json=probe_dirs is not None,
+    active_probe_stores = probe_stores if probe_stores is not None else shard_stores
+    seen_probe_sources: set[str] = set()
+    seen_probes: dict[str, _SeenArtifact[ProbeResult]] = {}
+    seen_probe_keys: dict[_ProbeLogicalKey, _SeenArtifact[ProbeResult]] = {}
+
+    probe_records = sorted(
+        (record for store in active_probe_stores for record in store.list_probe_records()),
+        key=lambda rec: rec.source,
     )
-    for path in probe_files:
-        raw = _read_json_object(path, label=f"probe file {path}")
-        probe = ProbeResult.from_dict(raw)
-        if path.stem != probe.probe_id:
-            raise ValueError(
-                f"probe filename stem mismatch: {path.name!r} does not match "
-                f"probe_id {probe.probe_id!r}"
-            )
-        _validate_probe_result_finite(probe)
-        if probe.dataset != dataset:
+    for record in probe_records:
+        if record.source in seen_probe_sources:
             continue
+        seen_probe_sources.add(record.source)
+        probe = _parse_probe_record(record.artifact_id, record.source, record.payload)
+        if (
+            probe.dataset != dataset
+            or probe.target_split != probe_target_split
+            or probe.use_ema != probe_use_ema
+        ):
+            continue
+        probe_payload = probe.to_dict()
         _record_artifact(
             seen_probes,
             kind="probe",
             artifact_id=probe.probe_id,
             item=probe,
-            payload=probe.to_dict(),
-            source=path,
+            payload=probe_payload,
+            source=record.source,
             duplicate_identical=duplicate_identical,
             conflicts=conflicts,
         )
+        logical_key = _ProbeLogicalKey(
+            group=_ProbeGroupKey(
+                dataset=probe.dataset,
+                sample_size=probe.sample_size,
+                seed=probe.seed,
+                target_split=probe.target_split,
+                use_ema=probe.use_ema,
+            ),
+            arm=probe.arm,
+        )
+        existing_by_key = seen_probe_keys.get(logical_key)
+        if existing_by_key is None:
+            seen_probe_keys[logical_key] = _SeenArtifact(
+                item=probe,
+                payload=probe_payload,
+                source=record.source,
+            )
+        elif existing_by_key.item.probe_id != probe.probe_id:
+            conflicts.append(
+                MergeConflict(
+                    artifact_kind="probe",
+                    artifact_id=(
+                        f"{probe.probe_id} (key conflict with {existing_by_key.item.probe_id})"
+                    ),
+                    source_a=existing_by_key.source,
+                    source_b=record.source,
+                    differing_fields=_differing_dict_keys(existing_by_key.payload, probe_payload),
+                )
+            )
 
-    if raise_on_conflict and conflicts:
+    if conflicts:
         raise ShardMergeConflictError(conflicts)
 
     runs = tuple(
         sorted(
-            (entry[0] for entry in seen_runs.values()),
+            (entry.item for entry in seen_runs.values()),
             key=lambda r: (r.sample_size, r.arm, r.seed, r.run_id),
         )
     )
     probes = tuple(
         sorted(
-            (entry[0] for entry in seen_probes.values()),
-            key=lambda p: (
-                p.sample_size,
-                p.arm,
-                p.seed,
-                p.target_split,
-                p.probe_id,
-            ),
+            (entry.item for entry in seen_probes.values()),
+            key=lambda p: (p.sample_size, p.arm, p.seed, p.target_split, p.probe_id),
         )
     )
 
-    arms = tuple(expected_arms) if expected_arms is not None else DEFAULT_SWEEP_ARMS
-    if not arms:
-        raise ValueError("expected_arms must be non-empty")
     sizes = (
-        tuple(sorted(set(expected_sample_sizes)))
-        if expected_sample_sizes is not None
+        validated_sizes
+        if validated_sizes is not None
         else _default_sample_sizes(dataset, runs)
     )
-    if any(size <= 0 for size in sizes):
-        raise ValueError(f"expected_sample_sizes must be positive, got {sizes!r}")
-
     expected_run_ids = tuple(
         sorted(
-            f"{dataset}__{arm}__n{size}__s{seed}"
+            format_run_id(dataset, arm, size, seed)
             for arm in arms
             for size in sizes
             for seed in norm_seeds
@@ -361,14 +432,13 @@ def merge_shard_outputs(
 
     return MergedShardDataset(
         dataset=dataset,
-        mode=mode,
         runs=runs,
         probes=probes,
         expected_run_ids=expected_run_ids,
         missing_run_ids=missing_run_ids,
         unexpected_run_ids=unexpected_run_ids,
         duplicate_identical_ids=tuple(sorted(duplicate_identical)),
-        conflicts=tuple(conflicts),
+        conflicts=(),
     )
 
 
@@ -404,11 +474,28 @@ class PairedConfidenceInterval:
 
 
 @dataclass(frozen=True)
+class ClassDiscordance:
+    """Per-class discordant image counts between two paired Arms."""
+
+    true_label: int
+    a_only_correct: int
+    b_only_correct: int
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize per-class discordance counts to JSON-compatible primitives."""
+        return {
+            "true_label": self.true_label,
+            "a_only_correct": self.a_only_correct,
+            "b_only_correct": self.b_only_correct,
+        }
+
+
+@dataclass(frozen=True)
 class McNemarResult:
     """Exact two-sided McNemar test outcome on paired per-image predictions."""
 
-    model_a: str
-    model_b: str
+    arm_a: str
+    arm_b: str
     total_images: int
     both_correct: int
     a_only_correct: int
@@ -419,12 +506,13 @@ class McNemarResult:
     acc_b: float
     diff_pp: float
     exact_p_value: float
+    per_class_discordance: tuple[ClassDiscordance, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this McNemar result to JSON-compatible primitives."""
         return {
-            "model_a": self.model_a,
-            "model_b": self.model_b,
+            "arm_a": self.arm_a,
+            "arm_b": self.arm_b,
             "total_images": self.total_images,
             "both_correct": self.both_correct,
             "a_only_correct": self.a_only_correct,
@@ -435,6 +523,7 @@ class McNemarResult:
             "acc_b": self.acc_b,
             "diff_pp": self.diff_pp,
             "exact_p_value": self.exact_p_value,
+            "per_class_discordance": [entry.to_dict() for entry in self.per_class_discordance],
         }
 
 
@@ -498,8 +587,7 @@ def _regularized_incomplete_beta(x: float, a: float, b: float) -> float:
 def _student_t_critical(df: int, confidence: float) -> float:
     if df < 1:
         raise ValueError(f"degrees of freedom must be >= 1, got {df}")
-    if not math.isfinite(confidence) or not 0.0 < confidence < 1.0:
-        raise ValueError(f"confidence must be strictly in (0, 1), got {confidence!r}")
+    _validate_confidence(confidence)
     target = 1.0 - confidence
     half_df = df / 2.0
     low = 0.0
@@ -530,8 +618,7 @@ def compute_paired_ci(
     n = len(values_a)
     if n < 2:
         raise ValueError(f"paired confidence interval requires at least 2 seeds, got {n}")
-    if not math.isfinite(confidence) or not 0.0 < confidence < 1.0:
-        raise ValueError(f"confidence must be strictly in (0, 1), got {confidence!r}")
+    _validate_confidence(confidence)
 
     if seeds is None:
         resolved_seeds = tuple(range(n))
@@ -540,9 +627,8 @@ def compute_paired_ci(
             raise ValueError(
                 f"seeds must have matching length with values, got {len(seeds)} and {n}"
             )
-        resolved_seeds = normalize_seeds(seeds)
-        if tuple(seeds) != resolved_seeds:
-            resolved_seeds = tuple(seeds)
+        normalize_seeds(seeds)
+        resolved_seeds = tuple(seeds)
 
     diffs: list[float] = []
     for idx, (val_a, val_b) in enumerate(zip(values_a, values_b, strict=True)):
@@ -589,8 +675,8 @@ def compute_mcnemar_test(
     predictions_a: Sequence[PerImagePrediction],
     predictions_b: Sequence[PerImagePrediction],
     *,
-    model_a: str = "model_a",
-    model_b: str = "model_b",
+    arm_a: str = "arm_a",
+    arm_b: str = "arm_b",
 ) -> McNemarResult:
     """Compute exact two-sided McNemar test on index-aligned PerImagePrediction sequences."""
     if not predictions_a or not predictions_b:
@@ -620,6 +706,9 @@ def compute_mcnemar_test(
     a_only_correct = 0
     b_only_correct = 0
     both_wrong = 0
+    class_a_only: dict[int, int] = defaultdict(int)
+    class_b_only: dict[int, int] = defaultdict(int)
+    seen_classes: set[int] = set()
 
     for idx in sorted(map_a):
         row_a = map_a[idx]
@@ -629,14 +718,17 @@ def compute_mcnemar_test(
                 f"true_label mismatch at sample index {idx}: "
                 f"{row_a.true_label} vs {row_b.true_label}"
             )
+        seen_classes.add(row_a.true_label)
         correct_a = row_a.predicted_label == row_a.true_label
         correct_b = row_b.predicted_label == row_b.true_label
         if correct_a and correct_b:
             both_correct += 1
         elif correct_a:
             a_only_correct += 1
+            class_a_only[row_a.true_label] += 1
         elif correct_b:
             b_only_correct += 1
+            class_b_only[row_a.true_label] += 1
         else:
             both_wrong += 1
 
@@ -645,9 +737,17 @@ def compute_mcnemar_test(
     acc_a = (both_correct + a_only_correct) / float(total)
     acc_b = (both_correct + b_only_correct) / float(total)
     p_value = _exact_two_sided_binomial_p(min(a_only_correct, b_only_correct), discordant)
+    per_class = tuple(
+        ClassDiscordance(
+            true_label=cls_id,
+            a_only_correct=class_a_only[cls_id],
+            b_only_correct=class_b_only[cls_id],
+        )
+        for cls_id in sorted(seen_classes)
+    )
     return McNemarResult(
-        model_a=model_a,
-        model_b=model_b,
+        arm_a=arm_a,
+        arm_b=arm_b,
         total_images=total,
         both_correct=both_correct,
         a_only_correct=a_only_correct,
@@ -658,10 +758,8 @@ def compute_mcnemar_test(
         acc_b=acc_b,
         diff_pp=100.0 * (acc_a - acc_b),
         exact_p_value=p_value,
+        per_class_discordance=per_class,
     )
-
-
-HypothesisId = Literal["H1", "H2", "H3"]
 
 
 @dataclass(frozen=True)
@@ -695,42 +793,13 @@ def _resolve_scarce_and_full_sizes(
     scarce_sample_size: int | None,
     full_sample_size: int | None,
 ) -> tuple[int | None, int | None]:
-    if scarce_sample_size is not None and scarce_sample_size <= 0:
-        raise ValueError(f"scarce_sample_size must be positive, got {scarce_sample_size}")
-    if full_sample_size is not None and full_sample_size <= 0:
-        raise ValueError(f"full_sample_size must be positive, got {full_sample_size}")
-
-    resolved_scarce = scarce_sample_size
-    resolved_full = full_sample_size
-    if resolved_scarce is None and resolved_full is None:
-        if dataset == "pathmnist":
-            resolved_scarce, resolved_full = 450, 89996
-        elif dataset == "cifar10":
-            resolved_scarce, resolved_full = 500, 45000
-        else:
-            sizes = sorted({run.sample_size for run in runs})
-            if len(sizes) >= 2:
-                resolved_scarce, resolved_full = sizes[0], sizes[-1]
-            elif len(sizes) == 1:
-                resolved_scarce = sizes[0]
-    elif resolved_scarce is None:
-        sizes = sorted({run.sample_size for run in runs})
-        if sizes and resolved_full is not None and sizes[0] < resolved_full:
-            resolved_scarce = sizes[0]
-    elif resolved_full is None:
-        sizes = sorted({run.sample_size for run in runs})
-        if sizes and sizes[-1] > resolved_scarce:
-            resolved_full = sizes[-1]
-
-    if (
-        resolved_scarce is not None
-        and resolved_full is not None
-        and resolved_scarce >= resolved_full
-    ):
-        raise ValueError(
-            f"scarce_sample_size ({resolved_scarce}) must be smaller than "
-            f"full_sample_size ({resolved_full})"
-        )
+    _validate_sample_size_bounds(scarce_sample_size, full_sample_size)
+    defaults = _default_sample_sizes(dataset, runs)
+    default_scarce = defaults[0] if len(defaults) >= 1 else None
+    default_full = defaults[-1] if len(defaults) >= 2 else None
+    resolved_scarce = scarce_sample_size if scarce_sample_size is not None else default_scarce
+    resolved_full = full_sample_size if full_sample_size is not None else default_full
+    _validate_sample_size_bounds(resolved_scarce, resolved_full)
     return resolved_scarce, resolved_full
 
 
@@ -745,10 +814,7 @@ def _index_accuracy_pp(
     for run in runs:
         raw_value = getattr(run, metric)
         if raw_value is None:
-            raise ValueError(
-                f"Run {run.run_id!r} has None for metric {metric!r}; "
-                "use a validation metric for Pilot Runs"
-            )
+            raise ValueError(f"Run {run.run_id!r} has None for test metric {metric!r}")
         acc_pp = 100.0 * require_finite(f"{run.run_id}.{metric}", float(raw_value))
         bucket = indexed.setdefault((run.arm, run.sample_size), {})
         if run.seed in bucket:
@@ -804,10 +870,9 @@ def evaluate_hypotheses(
     h1_threshold_pp: float = 2.0,
     confidence: float = 0.95,
 ) -> dict[str, HypothesisVerdict]:
-    """Evaluate pre-registered hypotheses H1, H2, and H3 from paired multi-seed Runs."""
+    """Evaluate pre-registered hypotheses H1, H2, and H3 from paired multi-seed Sweep Runs."""
     require_finite("h1_threshold_pp", h1_threshold_pp)
-    if not math.isfinite(confidence) or not 0.0 < confidence < 1.0:
-        raise ValueError(f"confidence must be strictly in (0, 1), got {confidence!r}")
+    _validate_confidence(confidence)
     scarce_n, full_n = _resolve_scarce_and_full_sizes(
         dataset,
         runs,
@@ -816,17 +881,18 @@ def evaluate_hypotheses(
     )
     indexed = _index_accuracy_pp(runs, metric=metric)
 
-    # H1: Delta(scarce_n) - Delta(full_n) >= h1_threshold_pp
     h1_ci: PairedConfidenceInterval | None = None
     if scarce_n is not None and full_n is not None:
-        ls = indexed.get(("Looped", scarce_n), {})
-        ds = indexed.get(("Distinct", scarce_n), {})
-        lf = indexed.get(("Looped", full_n), {})
-        df_map = indexed.get(("Distinct", full_n), {})
-        shared_h1 = sorted(set(ls) & set(ds) & set(lf) & set(df_map))
+        looped_scarce = indexed.get(("Looped", scarce_n), {})
+        distinct_scarce = indexed.get(("Distinct", scarce_n), {})
+        looped_full = indexed.get(("Looped", full_n), {})
+        distinct_full = indexed.get(("Distinct", full_n), {})
+        shared_h1 = sorted(
+            set(looped_scarce) & set(distinct_scarce) & set(looped_full) & set(distinct_full)
+        )
         if len(shared_h1) >= 2:
-            delta_scarce = [ls[s] - ds[s] for s in shared_h1]
-            delta_full = [lf[s] - df_map[s] for s in shared_h1]
+            delta_scarce = [looped_scarce[s] - distinct_scarce[s] for s in shared_h1]
+            delta_full = [looped_full[s] - distinct_full[s] for s in shared_h1]
             h1_ci = compute_paired_ci(
                 delta_scarce,
                 delta_full,
@@ -856,7 +922,6 @@ def evaluate_hypotheses(
         summary=_format_ci_summary("Delta(scarce) - Delta(full)", h1_ci),
     )
 
-    # H2: Delta(full_n) < 0.0 pp (Distinct beats Looped at full Sample Size)
     h2_ci = _paired_arm_ci(
         indexed,
         arm_a="Looped",
@@ -874,9 +939,9 @@ def evaluate_hypotheses(
         h2_verdict = "inconclusive"
 
     h2_statement = (
-        f"Delta({full_n}) < 0.00 pp (Distinct beats Looped at full data)"
+        f"Delta({full_n}) < 0.00 pp (Distinct beats Looped at full Sample Size)"
         if full_n is not None
-        else "Delta(full) < 0.00 pp (Distinct beats Looped at full data)"
+        else "Delta(full) < 0.00 pp (Distinct beats Looped at full Sample Size)"
     )
     h2_record = HypothesisVerdict(
         hypothesis="H2",
@@ -886,7 +951,6 @@ def evaluate_hypotheses(
         summary=_format_ci_summary("Looped - Distinct (full)", h2_ci),
     )
 
-    # H3: At scarce_n, Looped beats both Narrow and Short (paired CIs > 0)
     h3_narrow_ci = _paired_arm_ci(
         indexed,
         arm_a="Looped",
@@ -940,26 +1004,26 @@ def evaluate_hypotheses(
     return {"H1": h1_record, "H2": h2_record, "H3": h3_record}
 
 
-_STANDARD_MCNEMAR_PAIRS: tuple[tuple[str, str], ...] = (
-    ("Looped", "Distinct"),
-    ("Looped", "Narrow"),
-    ("Looped", "Short"),
-    ("Looped-SpatialUntied", "Looped"),
-)
-
-
 @dataclass(frozen=True)
 class PairedMcNemarComparison:
-    """Paired McNemar result tagged with dataset, Sample Size, seed, and split."""
+    """Paired McNemar result tagged with dataset, Sample Size, seed, split, and weight source."""
 
     dataset: str
     sample_size: int
     seed: int
     target_split: ProbeTargetSplit
     use_ema: bool
-    arm_a: str
-    arm_b: str
     result: McNemarResult
+
+    @property
+    def arm_a(self) -> str:
+        """First Arm name in this paired comparison."""
+        return self.result.arm_a
+
+    @property
+    def arm_b(self) -> str:
+        """Second Arm name in this paired comparison."""
+        return self.result.arm_b
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this tagged McNemar comparison to JSON-compatible primitives."""
@@ -969,8 +1033,6 @@ class PairedMcNemarComparison:
             "seed": self.seed,
             "target_split": self.target_split,
             "use_ema": self.use_ema,
-            "arm_a": self.arm_a,
-            "arm_b": self.arm_b,
             "result": self.result.to_dict(),
         }
 
@@ -1016,11 +1078,12 @@ class ArmSampleSummary:
 
 @dataclass(frozen=True)
 class AnalysisConfig:
-    """Configuration for merging Shard outputs and generating analysis artifacts."""
+    """Configuration for merging Sweep Shard outputs and generating analysis artifacts."""
 
     dataset: str
-    mode: RunMode = "sweep"
-    metric: AccuracyMetric | None = None
+    metric: AccuracyMetric = "ema_test_acc"
+    probe_target_split: ProbeTargetSplit = "test"
+    probe_use_ema: bool | None = None
     expected_arms: tuple[str, ...] | None = None
     expected_sample_sizes: tuple[int, ...] | None = None
     expected_seeds: tuple[int, ...] = DEFAULT_SWEEP_SEEDS
@@ -1028,59 +1091,41 @@ class AnalysisConfig:
     full_sample_size: int | None = None
     h1_threshold_pp: float = 2.0
     confidence_level: float = 0.95
-    allow_conflicts: bool = False
 
     def __post_init__(self) -> None:
         if not self.dataset:
             raise ValueError("dataset must be non-empty")
-        if self.mode not in VALID_RUN_MODES:
-            raise ValueError(f"mode must be 'pilot' or 'sweep', got {self.mode!r}")
-        if self.metric is not None and self.metric not in VALID_ACCURACY_METRICS:
+        if self.metric not in VALID_ACCURACY_METRICS:
             raise ValueError(f"unsupported metric: {self.metric!r}")
-        if self.expected_arms is not None and not self.expected_arms:
-            raise ValueError("expected_arms must be non-empty when supplied")
+        if self.probe_target_split not in VALID_PROBE_TARGET_SPLITS:
+            raise ValueError(
+                f"probe_target_split must be 'val' or 'test', got {self.probe_target_split!r}"
+            )
+        if self.expected_arms is not None:
+            _validate_expected_arms(self.expected_arms)
         if self.expected_sample_sizes is not None:
-            if not self.expected_sample_sizes:
-                raise ValueError("expected_sample_sizes must be non-empty when supplied")
-            if any(size <= 0 for size in self.expected_sample_sizes):
-                raise ValueError(
-                    f"expected_sample_sizes must be positive, got {self.expected_sample_sizes!r}"
-                )
+            _validate_expected_sample_sizes(self.expected_sample_sizes)
         normalize_seeds(self.expected_seeds)
-        if self.scarce_sample_size is not None and self.scarce_sample_size <= 0:
-            raise ValueError(f"scarce_sample_size must be positive, got {self.scarce_sample_size}")
-        if self.full_sample_size is not None and self.full_sample_size <= 0:
-            raise ValueError(f"full_sample_size must be positive, got {self.full_sample_size}")
-        if (
-            self.scarce_sample_size is not None
-            and self.full_sample_size is not None
-            and self.scarce_sample_size >= self.full_sample_size
-        ):
-            raise ValueError(
-                f"scarce_sample_size ({self.scarce_sample_size}) must be smaller than "
-                f"full_sample_size ({self.full_sample_size})"
-            )
+        _validate_sample_size_bounds(self.scarce_sample_size, self.full_sample_size)
         require_finite("h1_threshold_pp", self.h1_threshold_pp)
-        if not math.isfinite(self.confidence_level) or not 0.0 < self.confidence_level < 1.0:
-            raise ValueError(
-                f"confidence_level must be strictly in (0, 1), got {self.confidence_level!r}"
-            )
+        _validate_confidence(self.confidence_level, name="confidence_level")
 
     @property
-    def effective_metric(self) -> AccuracyMetric:
-        """Default evaluation metric matching Run mode unless explicitly overridden."""
-        if self.metric is not None:
-            return self.metric
-        return "ema_test_acc" if self.mode == "sweep" else "ema_val_acc"
+    def effective_probe_use_ema(self) -> bool:
+        """Filter Probes to EMA weights when using EMA test accuracy unless overridden."""
+        if self.probe_use_ema is not None:
+            return self.probe_use_ema
+        return self.metric == "ema_test_acc"
 
 
 @dataclass(frozen=True)
 class AnalysisReport:
-    """Complete output of merging Shards, running statistical tests, and rendering outputs."""
+    """Complete output of merging Shards, running statistical tests, and persisting outputs."""
 
     dataset: str
-    mode: RunMode
     metric: AccuracyMetric
+    probe_target_split: ProbeTargetSplit
+    probe_use_ema: bool
     confidence_level: float
     merged: MergedShardDataset
     arm_summaries: tuple[ArmSampleSummary, ...]
@@ -1089,11 +1134,12 @@ class AnalysisReport:
     generated_files: dict[str, str]
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize this analysis report to JSON-compatible primitives."""
+        """Serialize this analysis report to lightweight JSON-compatible primitives."""
         return {
             "dataset": self.dataset,
-            "mode": self.mode,
             "metric": self.metric,
+            "probe_target_split": self.probe_target_split,
+            "probe_use_ema": self.probe_use_ema,
             "confidence_level": self.confidence_level,
             "merged": self.merged.to_dict(),
             "arm_summaries": [row.to_dict() for row in self.arm_summaries],
@@ -1106,12 +1152,7 @@ class AnalysisReport:
 
 
 def _loss_metric_for(metric: AccuracyMetric) -> str:
-    return {
-        "ema_test_acc": "ema_test_loss",
-        "test_acc": "test_loss",
-        "ema_val_acc": "ema_val_loss",
-        "val_acc": "val_loss",
-    }[metric]
+    return "ema_test_loss" if metric == "ema_test_acc" else "test_loss"
 
 
 def _build_arm_summaries(
@@ -1181,59 +1222,57 @@ def _build_arm_summaries(
     return tuple(summaries)
 
 
+def _select_mcnemar_pairs(by_arm: dict[str, ProbeResult]) -> list[tuple[str, str]]:
+    standard = [
+        (arm_a, arm_b)
+        for arm_a, arm_b in _STANDARD_MCNEMAR_PAIRS
+        if arm_a in by_arm and arm_b in by_arm
+    ]
+    if standard:
+        return standard
+    first, second = sorted(by_arm)[:2]
+    return [(first, second)]
+
+
 def _build_mcnemar_comparisons(
     probes: Sequence[ProbeResult],
 ) -> tuple[PairedMcNemarComparison, ...]:
-    grouped: dict[tuple[str, int, int, ProbeTargetSplit, bool], dict[str, ProbeResult]] = {}
+    grouped: dict[_ProbeGroupKey, dict[str, ProbeResult]] = {}
     for probe in probes:
         if not probe.predictions:
             continue
-        key = (probe.dataset, probe.sample_size, probe.seed, probe.target_split, probe.use_ema)
+        key = _ProbeGroupKey(
+            dataset=probe.dataset,
+            sample_size=probe.sample_size,
+            seed=probe.seed,
+            target_split=probe.target_split,
+            use_ema=probe.use_ema,
+        )
         grouped.setdefault(key, {})[probe.arm] = probe
 
     comparisons: list[PairedMcNemarComparison] = []
-    for (dataset, sample_size, seed, target_split, use_ema), by_arm in sorted(grouped.items()):
+    sorted_keys = sorted(
+        grouped,
+        key=lambda k: (k.dataset, k.sample_size, k.seed, k.target_split, not k.use_ema),
+    )
+    for key in sorted_keys:
+        by_arm = grouped[key]
         if len(by_arm) < 2:
             continue
-        matched_any = False
-        for arm_a, arm_b in _STANDARD_MCNEMAR_PAIRS:
-            if arm_a in by_arm and arm_b in by_arm:
-                result = compute_mcnemar_test(
-                    by_arm[arm_a].predictions,
-                    by_arm[arm_b].predictions,
-                    model_a=arm_a,
-                    model_b=arm_b,
-                )
-                comparisons.append(
-                    PairedMcNemarComparison(
-                        dataset=dataset,
-                        sample_size=sample_size,
-                        seed=seed,
-                        target_split=target_split,
-                        use_ema=use_ema,
-                        arm_a=arm_a,
-                        arm_b=arm_b,
-                        result=result,
-                    )
-                )
-                matched_any = True
-        if not matched_any:
-            arm_a, arm_b = sorted(by_arm)[:2]
+        for arm_a, arm_b in _select_mcnemar_pairs(by_arm):
             result = compute_mcnemar_test(
                 by_arm[arm_a].predictions,
                 by_arm[arm_b].predictions,
-                model_a=arm_a,
-                model_b=arm_b,
+                arm_a=arm_a,
+                arm_b=arm_b,
             )
             comparisons.append(
                 PairedMcNemarComparison(
-                    dataset=dataset,
-                    sample_size=sample_size,
-                    seed=seed,
-                    target_split=target_split,
-                    use_ema=use_ema,
-                    arm_a=arm_a,
-                    arm_b=arm_b,
+                    dataset=key.dataset,
+                    sample_size=key.sample_size,
+                    seed=key.seed,
+                    target_split=key.target_split,
+                    use_ema=key.use_ema,
                     result=result,
                 )
             )
@@ -1241,36 +1280,37 @@ def _build_mcnemar_comparisons(
 
 
 def run_analysis(
-    shard_dirs: Sequence[Path],
-    output_dir: Path,
+    shard_stores: Sequence[ArtifactStore],
+    output_store: ArtifactStore,
     config: AnalysisConfig,
     *,
-    probe_dirs: Sequence[Path] | None = None,
+    probe_stores: Sequence[ArtifactStore] | None = None,
     render_figures: bool = True,
 ) -> AnalysisReport:
-    """Merge Shard outputs, evaluate hypotheses and McNemar tests, and write defense artifacts."""
-    from looped_convnext.figures import write_analysis_tables_and_figures
+    """Merge Sweep Shard stores, evaluate hypotheses and McNemar tests, and persist artifacts."""
+    from looped_convnext.figures import render_analysis_figures
+    from looped_convnext.reporting import format_analysis_tables
 
-    metric = config.effective_metric
+    probe_use_ema = config.effective_probe_use_ema
     merged = merge_shard_outputs(
-        shard_dirs,
+        shard_stores,
         dataset=config.dataset,
-        mode=config.mode,
-        probe_dirs=probe_dirs,
+        probe_stores=probe_stores,
+        probe_target_split=config.probe_target_split,
+        probe_use_ema=probe_use_ema,
         expected_arms=config.expected_arms,
         expected_sample_sizes=config.expected_sample_sizes,
         expected_seeds=config.expected_seeds,
-        raise_on_conflict=not config.allow_conflicts,
     )
     arm_summaries = _build_arm_summaries(
         merged.runs,
-        metric=metric,
+        metric=config.metric,
         confidence=config.confidence_level,
     )
     hypotheses = evaluate_hypotheses(
         merged.runs,
         dataset=config.dataset,
-        metric=metric,
+        metric=config.metric,
         scarce_sample_size=config.scarce_sample_size,
         full_sample_size=config.full_sample_size,
         h1_threshold_pp=config.h1_threshold_pp,
@@ -1278,34 +1318,38 @@ def run_analysis(
     )
     mcnemar_results = _build_mcnemar_comparisons(merged.probes)
 
-    out_path = Path(output_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
-    generated = write_analysis_tables_and_figures(
-        output_dir=out_path,
+    core_report = AnalysisReport(
         dataset=config.dataset,
-        mode=config.mode,
-        metric=metric,
+        metric=config.metric,
+        probe_target_split=config.probe_target_split,
+        probe_use_ema=probe_use_ema,
         confidence_level=config.confidence_level,
         merged=merged,
         arm_summaries=arm_summaries,
         hypotheses=hypotheses,
         mcnemar_results=mcnemar_results,
-        h1_threshold_pp=config.h1_threshold_pp,
-        render_figures=render_figures,
+        generated_files={},
     )
 
-    summary_path = out_path / "analysis_summary.json"
-    generated["analysis_summary.json"] = str(summary_path)
-    report = AnalysisReport(
-        dataset=config.dataset,
-        mode=config.mode,
-        metric=metric,
-        confidence_level=config.confidence_level,
-        merged=merged,
-        arm_summaries=arm_summaries,
-        hypotheses=hypotheses,
-        mcnemar_results=mcnemar_results,
-        generated_files=generated,
-    )
-    _write_json_atomic(summary_path, report.to_dict())
-    return report
+    artifacts: dict[str, bytes] = dict(format_analysis_tables(core_report))
+    if render_figures:
+        artifacts.update(render_analysis_figures(core_report))
+
+    generated: dict[str, str] = {}
+    for filename in sorted(artifacts):
+        generated[filename] = output_store.save_analysis_file(filename, artifacts[filename])
+
+    summary_name = "analysis_summary.json"
+    summary_placeholder = replace(core_report, generated_files=dict(generated))
+    placeholder_bytes = (
+        json.dumps(summary_placeholder.to_dict(), indent=2, sort_keys=True, allow_nan=False) + "\n"
+    ).encode("utf-8")
+    summary_location = output_store.save_analysis_file(summary_name, placeholder_bytes)
+    generated[summary_name] = summary_location
+
+    final_report = replace(core_report, generated_files=generated)
+    final_bytes = (
+        json.dumps(final_report.to_dict(), indent=2, sort_keys=True, allow_nan=False) + "\n"
+    ).encode("utf-8")
+    output_store.save_analysis_file(summary_name, final_bytes)
+    return final_report
