@@ -9,11 +9,14 @@ from pathlib import Path
 
 from looped_convnext.adapters.local_store import LocalArtifactStore
 from looped_convnext.adapters.synthetic_dataset import SyntheticDatasetAdapter
+from looped_convnext.models.registry import registered_arms
 from looped_convnext.runner import run_experiment
 from looped_convnext.types import (
     VALID_PRECISION_MODES,
+    VALID_RESIDUAL_SCALES,
     VALID_RUN_MODES,
     PrecisionMode,
+    ResidualScaleMode,
     RunConfig,
     RunMode,
 )
@@ -25,7 +28,8 @@ def _build_parser() -> argparse.ArgumentParser:
         description="Execute one controlled ConvNeXt V2 training and evaluation Run.",
     )
     parser.add_argument("--dataset", choices=["synthetic"], default="synthetic")
-    parser.add_argument("--arm", default="Distinct")
+    parser.add_argument("--arm", choices=registered_arms(), default="Distinct")
+    parser.add_argument("--residual-scale", choices=VALID_RESIDUAL_SCALES, default="1.0")
     parser.add_argument("--sample-size", type=int, required=True)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--steps", type=int, default=6000)
@@ -48,6 +52,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     mode: RunMode = args.mode
     precision: PrecisionMode = args.precision
+    residual_scale: ResidualScaleMode = args.residual_scale
 
     config = RunConfig(
         dataset=args.dataset,
@@ -64,6 +69,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ema_decay=args.ema_decay,
         mode=mode,
         precision=precision,
+        residual_scale=residual_scale,
         device=args.device,
     )
     dataset_adapter = SyntheticDatasetAdapter(

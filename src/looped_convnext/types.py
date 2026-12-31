@@ -9,8 +9,10 @@ from torch.utils.data import Dataset
 
 PrecisionMode = Literal["auto", "fp32", "fp16", "bf16"]
 ResolvedPrecision = Literal["fp32", "fp16", "bf16"]
+ResidualScaleMode = Literal["1.0", "1/R"]
 RunMode = Literal["pilot", "sweep"]
 
+VALID_RESIDUAL_SCALES: tuple[ResidualScaleMode, ...] = ("1.0", "1/R")
 VALID_RUN_MODES: tuple[RunMode, ...] = ("pilot", "sweep")
 VALID_PRECISION_MODES: tuple[PrecisionMode, ...] = ("auto", "fp32", "fp16", "bf16")
 
@@ -41,6 +43,7 @@ class RunConfig:
     ema_decay: float = 0.999
     mode: RunMode = "sweep"
     precision: PrecisionMode = "auto"
+    residual_scale: ResidualScaleMode = "1.0"
     device: str = "cpu"
 
     def __post_init__(self) -> None:
@@ -73,6 +76,8 @@ class RunConfig:
             raise ValueError(f"mode must be 'pilot' or 'sweep', got {self.mode!r}")
         if self.precision not in VALID_PRECISION_MODES:
             raise ValueError(f"unsupported precision mode: {self.precision!r}")
+        if self.residual_scale not in VALID_RESIDUAL_SCALES:
+            raise ValueError(f"unsupported residual_scale: {self.residual_scale!r}")
 
     @property
     def effective_warmup_steps(self) -> int:

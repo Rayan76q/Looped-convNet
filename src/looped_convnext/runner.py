@@ -229,7 +229,11 @@ def run_experiment(
     if config.mode == "sweep" and splits.test is None:
         raise ValueError("Sweep mode requires a test split in DatasetSplitBundle")
 
-    model = build_model(config.arm, num_classes=config.num_classes).to(device)
+    model = build_model(
+        config.arm,
+        num_classes=config.num_classes,
+        residual_scale=config.residual_scale,
+    ).to(device)
     param_count = model.count_parameters()
     flops_per_image = model.estimate_flops(config.image_size)
 
