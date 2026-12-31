@@ -27,6 +27,37 @@ def validate_residual_scale(residual_scale: ResidualScaleMode) -> ResidualScaleM
     return residual_scale
 
 
+def normalize_seeds(seeds: Sequence[int]) -> tuple[int, ...]:
+    """Validate non-negative unique integer seeds and return them sorted."""
+    if not seeds:
+        raise ValueError("seeds must be non-empty")
+    for seed in seeds:
+        if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
+            raise ValueError(f"seeds must be non-negative integers, got {seed!r}")
+    if len(set(seeds)) != len(seeds):
+        raise ValueError(f"seeds must not contain duplicates: {tuple(seeds)!r}")
+    return tuple(sorted(seeds))
+
+
+def validate_safe_artifact_id(
+    value: str,
+    *,
+    label: str,
+    allow_leading_dot: bool = False,
+) -> str:
+    """Reject empty, whitespace-padded, traversal, or separator-bearing artifact names."""
+    if (
+        not value
+        or value != value.strip()
+        or (not allow_leading_dot and value.startswith("."))
+        or "/" in value
+        or "\\" in value
+        or ".." in value
+    ):
+        raise ValueError(f"unsafe {label}: {value!r}")
+    return value
+
+
 @dataclass(frozen=True)
 class PrecisionPolicy:
     """Resolved mixed-precision configuration for a Run."""
@@ -88,13 +119,12 @@ class RunConfig:
         if self.precision not in VALID_PRECISION_MODES:
             raise ValueError(f"unsupported precision mode: {self.precision!r}")
         validate_residual_scale(self.residual_scale)
-        if self.run_id_suffix and (
-            self.run_id_suffix != self.run_id_suffix.strip()
-            or "/" in self.run_id_suffix
-            or "\\" in self.run_id_suffix
-            or ".." in self.run_id_suffix
-        ):
-            raise ValueError(f"unsafe run_id_suffix: {self.run_id_suffix!r}")
+        if self.run_id_suffix:
+            validate_safe_artifact_id(
+                self.run_id_suffix,
+                label="run_id_suffix",
+                allow_leading_dot=True,
+            )
 
     @property
     def effective_warmup_steps(self) -> int:
@@ -221,6 +251,9 @@ class ArtifactStore(Protocol):
 
     def has_metrics(self, run_id: str) -> bool:
         """Return True when persisted metrics JSON exists and parses as a valid dict."""
+
+    def has_checkpoint(self, run_id: str) -> bool:
+        """Return True when a persisted checkpoint exists for a Run."""
 
     def delete_checkpoint(self, run_id: str) -> None:
         """Remove a persisted checkpoint if present without touching metrics."""

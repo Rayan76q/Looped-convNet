@@ -9,19 +9,7 @@ from typing import Any, BinaryIO, cast
 import torch
 
 from looped_convnext.adapters._atomic import atomic_write
-
-
-def _validate_report_name(name: str) -> str:
-    if (
-        not name
-        or name != name.strip()
-        or name.startswith(".")
-        or "/" in name
-        or "\\" in name
-        or ".." in name
-    ):
-        raise ValueError(f"unsafe report name: {name!r}")
-    return name
+from looped_convnext.types import validate_safe_artifact_id
 
 
 def _reject_nonfinite_json_constant(token: str) -> Any:
@@ -34,6 +22,14 @@ def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
         handle.write(encoded.encode("utf-8"))
 
     atomic_write(path, _write)
+
+
+def _read_json_object(path: Path, *, label: str) -> dict[str, Any]:
+    with path.open("r", encoding="utf-8") as handle:
+        data = json.load(handle, parse_constant=_reject_nonfinite_json_constant)
+    if not isinstance(data, dict):
+        raise ValueError(f"{label} must contain a JSON object")
+    return cast(dict[str, Any], data)
 
 
 class LocalArtifactStore:
@@ -51,25 +47,24 @@ class LocalArtifactStore:
         return self.checkpoints_dir / f"{run_id}.pt"
 
     def report_path(self, name: str) -> Path:
-        return self.root / f"{_validate_report_name(name)}.json"
+        safe_name = validate_safe_artifact_id(name, label="report name")
+        return self.root / f"{safe_name}.json"
 
     def save_metrics(self, run_id: str, payload: dict[str, Any]) -> None:
         _write_json_atomic(self.metrics_path(run_id), payload)
 
     def load_metrics(self, run_id: str) -> dict[str, Any]:
-        with self.metrics_path(run_id).open("r", encoding="utf-8") as handle:
-            return cast(dict[str, Any], json.load(handle))
+        return _read_json_object(self.metrics_path(run_id), label=f"metrics {run_id!r}")
 
     def has_metrics(self, run_id: str) -> bool:
         path = self.metrics_path(run_id)
         if not path.is_file():
             return False
         try:
-            with path.open("r", encoding="utf-8") as handle:
-                parsed = json.load(handle, parse_constant=_reject_nonfinite_json_constant)
+            _read_json_object(path, label=f"metrics {run_id!r}")
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
             return False
-        return isinstance(parsed, dict)
+        return True
 
     def save_checkpoint(self, run_id: str, payload: dict[str, Any]) -> None:
         atomic_write(self.checkpoint_path(run_id), lambda handle: torch.save(payload, handle))
@@ -80,6 +75,9 @@ class LocalArtifactStore:
             torch.load(self.checkpoint_path(run_id), map_location="cpu", weights_only=True),
         )
 
+    def has_checkpoint(self, run_id: str) -> bool:
+        return self.checkpoint_path(run_id).is_file()
+
     def delete_checkpoint(self, run_id: str) -> None:
         self.checkpoint_path(run_id).unlink(missing_ok=True)
 
@@ -87,8 +85,4 @@ class LocalArtifactStore:
         _write_json_atomic(self.report_path(name), payload)
 
     def load_report(self, name: str) -> dict[str, Any]:
-        with self.report_path(name).open("r", encoding="utf-8") as handle:
-            data = json.load(handle, parse_constant=_reject_nonfinite_json_constant)
-        if not isinstance(data, dict):
-            raise ValueError(f"report {name!r} must contain a JSON object")
-        return cast(dict[str, Any], data)
+        return _read_json_object(self.report_path(name), label=f"report {name!r}")

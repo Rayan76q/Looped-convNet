@@ -67,6 +67,27 @@ def _parse_csv_floats(raw: str, *, field_name: str) -> tuple[float, ...]:
     return tuple(values)
 
 
+def _parse_lr_per_arm(raw: str) -> dict[str, float]:
+    parts = _parse_csv_strings(raw, field_name="lr_per_arm")
+    mapping: dict[str, float] = {}
+    for part in parts:
+        if "=" not in part:
+            raise ValueError(f"lr_per_arm entries must use Arm=LR syntax, got {part!r}")
+        arm_raw, lr_raw = part.split("=", 1)
+        arm = arm_raw.strip()
+        if not arm:
+            raise ValueError(f"lr_per_arm entry is missing Arm name: {part!r}")
+        if arm in mapping:
+            raise ValueError(f"lr_per_arm contains duplicate Arm {arm!r}")
+        try:
+            mapping[arm] = float(lr_raw.strip())
+        except ValueError as exc:
+            raise ValueError(
+                f"lr_per_arm value for {arm!r} must be a float, got {lr_raw!r}"
+            ) from exc
+    return mapping
+
+
 def _parse_csv_residual_scales(raw: str) -> tuple[ResidualScaleMode, ...]:
     parts = _parse_csv_strings(raw, field_name="pilot_residual_scales")
     scales: list[ResidualScaleMode] = []
@@ -101,6 +122,30 @@ def _build_default_dataset_adapter(
             test_size=max(min(max(sample_sizes), 16), 4),
         )
     raise ValueError(f"unsupported dataset: {dataset!r}")
+
+
+def _resolve_dataset_adapter(
+    *,
+    dataset_adapter: DatasetAdapter | None,
+    args: argparse.Namespace,
+    image_size: int | None,
+    num_classes: int | None,
+    sample_sizes: tuple[int, ...] | None,
+) -> DatasetAdapter:
+    if dataset_adapter is not None:
+        return dataset_adapter
+    assert sample_sizes is not None
+    assert image_size is not None
+    assert num_classes is not None
+    return _build_default_dataset_adapter(
+        dataset=args.dataset,
+        data_dir=args.data_dir,
+        output_dir=args.output_dir,
+        download=args.download,
+        image_size=image_size,
+        num_classes=num_classes,
+        sample_sizes=sample_sizes,
+    )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -138,6 +183,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--steps", type=int, default=6000)
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--lr-per-arm", default=None)
     parser.add_argument(
         "--residual-scale",
         choices=VALID_RESIDUAL_SCALES,
@@ -145,6 +191,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--pilot-lrs", default=None)
     parser.add_argument("--pilot-residual-scales", default=None)
+    parser.add_argument("--projected-sweep-runs", type=int, default=None)
+    parser.add_argument("--max-estimated-sweep-hours", type=float, default=24.0)
+    parser.add_argument("--max-vram-mb", type=float, default=15_000.0)
+    parser.add_argument("--min-val-acc", type=float, default=None)
+    parser.add_argument("--report-name", default=None)
     parser.add_argument(
         "--checkpoint-retention",
         choices=VALID_CHECKPOINT_RETENTIONS,
@@ -219,22 +270,18 @@ def main(
                 resume=args.resume,
                 checkpoint_retention=pilot_retention,
                 probe_sample_sizes=probe_sample_sizes,
+                projected_sweep_runs=args.projected_sweep_runs,
+                max_estimated_sweep_hours=args.max_estimated_sweep_hours,
+                max_vram_mb=args.max_vram_mb,
+                min_val_acc=args.min_val_acc,
+                report_name=args.report_name,
             )
-            assert pilot_cfg.sample_sizes is not None
-            assert pilot_cfg.image_size is not None
-            assert pilot_cfg.num_classes is not None
-            active_adapter = (
-                dataset_adapter
-                if dataset_adapter is not None
-                else _build_default_dataset_adapter(
-                    dataset=args.dataset,
-                    data_dir=args.data_dir,
-                    output_dir=args.output_dir,
-                    download=args.download,
-                    image_size=pilot_cfg.image_size,
-                    num_classes=pilot_cfg.num_classes,
-                    sample_sizes=pilot_cfg.sample_sizes,
-                )
+            active_adapter = _resolve_dataset_adapter(
+                dataset_adapter=dataset_adapter,
+                args=args,
+                image_size=pilot_cfg.image_size,
+                num_classes=pilot_cfg.num_classes,
+                sample_sizes=pilot_cfg.sample_sizes,
             )
             payload = run_pilot_shard(pilot_cfg, active_adapter, active_store).to_dict()
         else:
@@ -242,6 +289,9 @@ def main(
                 args.checkpoint_retention
                 if args.checkpoint_retention is not None
                 else "probe_targets"
+            )
+            lr_per_arm = (
+                _parse_lr_per_arm(args.lr_per_arm) if args.lr_per_arm is not None else None
             )
             sweep_cfg = SweepShardConfig(
                 dataset=args.dataset,
@@ -253,28 +303,21 @@ def main(
                 image_size=args.image_size,
                 num_classes=args.num_classes,
                 lr=args.lr,
+                lr_per_arm=lr_per_arm,
                 precision=precision,
                 residual_scale=residual_scale,
                 device=args.device,
                 resume=args.resume,
                 checkpoint_retention=sweep_retention,
                 probe_sample_sizes=probe_sample_sizes,
+                report_name=args.report_name,
             )
-            assert sweep_cfg.sample_sizes is not None
-            assert sweep_cfg.image_size is not None
-            assert sweep_cfg.num_classes is not None
-            active_adapter = (
-                dataset_adapter
-                if dataset_adapter is not None
-                else _build_default_dataset_adapter(
-                    dataset=args.dataset,
-                    data_dir=args.data_dir,
-                    output_dir=args.output_dir,
-                    download=args.download,
-                    image_size=sweep_cfg.image_size,
-                    num_classes=sweep_cfg.num_classes,
-                    sample_sizes=sweep_cfg.sample_sizes,
-                )
+            active_adapter = _resolve_dataset_adapter(
+                dataset_adapter=dataset_adapter,
+                args=args,
+                image_size=sweep_cfg.image_size,
+                num_classes=sweep_cfg.num_classes,
+                sample_sizes=sweep_cfg.sample_sizes,
             )
             payload = run_sweep_shard(sweep_cfg, active_adapter, active_store).to_dict()
     except (ValueError, FileNotFoundError) as exc:

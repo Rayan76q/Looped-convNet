@@ -155,9 +155,13 @@ def _infinite_batches(
         yield from loader
 
 
+class NonFiniteMetricError(ValueError):
+    """Raised when a training or evaluation metric becomes NaN or infinite."""
+
+
 def _require_finite(name: str, value: float) -> float:
     if not math.isfinite(value):
-        raise ValueError(f"{name} must be finite, got {value!r}")
+        raise NonFiniteMetricError(f"{name} must be finite, got {value!r}")
     return value
 
 

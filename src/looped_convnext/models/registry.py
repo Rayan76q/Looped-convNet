@@ -37,34 +37,38 @@ def _make_convnext_builder(stage_specs: tuple[StageSpec, StageSpec, StageSpec]) 
     return _build
 
 
-_ARM_BUILDERS: Final[Mapping[str, ArmBuilder]] = MappingProxyType(
+_ARM_STAGE_SPECS: Final[Mapping[str, tuple[StageSpec, StageSpec, StageSpec]]] = MappingProxyType(
     {
-        "Distinct": _make_convnext_builder(
-            (StageSpec(64, 2), StageSpec(128, 2), StageSpec(256, 6))
+        "Distinct": (StageSpec(64, 2), StageSpec(128, 2), StageSpec(256, 6)),
+        "Looped": (StageSpec(64, 2), StageSpec(128, 2), StageSpec(256, 1, passes=6)),
+        "Looped-SpatialUntied": (
+            StageSpec(64, 2),
+            StageSpec(128, 2),
+            StageSpec(256, 1, passes=6, spatial_untied=True),
         ),
-        "Looped": _make_convnext_builder(
-            (StageSpec(64, 2), StageSpec(128, 2), StageSpec(256, 1, passes=6))
-        ),
-        "Looped-SpatialUntied": _make_convnext_builder(
-            (
-                StageSpec(64, 2),
-                StageSpec(128, 2),
-                StageSpec(256, 1, passes=6, spatial_untied=True),
-            )
-        ),
-        "Narrow": _make_convnext_builder(
-            (StageSpec(32, 2), StageSpec(64, 2), StageSpec(128, 6))
-        ),
-        "Short": _make_convnext_builder(
-            (StageSpec(64, 2), StageSpec(128, 2), StageSpec(256, 1))
-        ),
+        "Narrow": (StageSpec(32, 2), StageSpec(64, 2), StageSpec(128, 6)),
+        "Short": (StageSpec(64, 2), StageSpec(128, 2), StageSpec(256, 1)),
     }
+)
+
+_ARM_BUILDERS: Final[Mapping[str, ArmBuilder]] = MappingProxyType(
+    {arm: _make_convnext_builder(specs) for arm, specs in _ARM_STAGE_SPECS.items()}
 )
 
 
 def registered_arms() -> tuple[str, ...]:
     """Return sorted names of registered Arms."""
     return tuple(sorted(_ARM_BUILDERS))
+
+
+def is_repeated_arm(arm: str) -> bool:
+    """Return True if a registered Arm repeats any Stage for more than one Pass."""
+    try:
+        specs = _ARM_STAGE_SPECS[arm]
+    except KeyError as exc:
+        available = ", ".join(registered_arms()) or "<none>"
+        raise ValueError(f"Unknown Arm {arm!r}. Registered Arms: {available}") from exc
+    return any(spec.passes > 1 for spec in specs)
 
 
 def build_model(

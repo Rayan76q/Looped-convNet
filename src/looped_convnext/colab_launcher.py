@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
@@ -15,6 +14,7 @@ from looped_convnext.types import (
     CommandResult,
     PrecisionMode,
     RunMode,
+    normalize_seeds,
 )
 
 ColabGpu = Literal["T4", "L4", "A100"]
@@ -76,17 +76,6 @@ def _validate_session_name(session_name: str) -> str:
     return session_name
 
 
-def _normalize_seeds(seeds: Sequence[int]) -> tuple[int, ...]:
-    if not seeds:
-        raise ValueError("seeds must be non-empty")
-    for seed in seeds:
-        if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
-            raise ValueError(f"seeds must be non-negative integers, got {seed!r}")
-    if len(set(seeds)) != len(seeds):
-        raise ValueError(f"seeds must not contain duplicates: {tuple(seeds)!r}")
-    return tuple(sorted(seeds))
-
-
 def parse_seed_shard(raw: str) -> tuple[int, ...]:
     """Parse a comma-separated list of unique non-negative seed integers."""
     if not raw or not raw.strip():
@@ -101,7 +90,7 @@ def parse_seed_shard(raw: str) -> tuple[int, ...]:
         except ValueError as exc:
             raise ValueError(f"seed shard entries must be integers, got {part!r}") from exc
         parsed.append(seed)
-    return _normalize_seeds(parsed)
+    return normalize_seeds(parsed)
 
 
 @dataclass(frozen=True)
@@ -134,7 +123,7 @@ class ColabJobSpec:
             raise ValueError(f"unsupported mode: {self.mode!r}")
         if self.precision not in VALID_PRECISION_MODES:
             raise ValueError(f"unsupported precision mode: {self.precision!r}")
-        object.__setattr__(self, "seeds", _normalize_seeds(self.seeds))
+        object.__setattr__(self, "seeds", normalize_seeds(self.seeds))
 
         mount_path = _validate_posix_abs_path(
             self.drive_mount_path,
