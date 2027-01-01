@@ -99,6 +99,9 @@ class LocalArtifactStore:
             return False
         return True
 
+    def delete_metrics(self, run_id: str) -> None:
+        self.metrics_path(run_id).unlink(missing_ok=True)
+
     def save_checkpoint(self, run_id: str, payload: dict[str, Any]) -> None:
         atomic_write(self.checkpoint_path(run_id), lambda handle: torch.save(payload, handle))
 

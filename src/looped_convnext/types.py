@@ -290,6 +290,9 @@ class ArtifactStore(Protocol):
     def has_metrics(self, run_id: str) -> bool:
         """Return True when persisted metrics JSON exists and parses as a valid dict."""
 
+    def delete_metrics(self, run_id: str) -> None:
+        """Remove persisted metrics JSON for a Run if present."""
+
     def has_checkpoint(self, run_id: str) -> bool:
         """Return True when a persisted checkpoint exists for a Run."""
 

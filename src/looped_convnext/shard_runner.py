@@ -947,6 +947,8 @@ class ShardRunSummary:
     missing_checkpoint_run_ids: tuple[str, ...]
     wall_seconds_total: float
     results: tuple[RunResult, ...]
+    diverged_runs: int
+    diverged_run_errors: dict[str, str]
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this summary to a JSON-compatible dictionary."""
@@ -958,7 +960,11 @@ def run_sweep_shard(
     dataset_adapter: DatasetAdapter,
     store: ArtifactStore,
 ) -> ShardRunSummary:
-    """Execute a resumable Sweep Shard and persist its summary report."""
+    """Execute a resumable Sweep Shard and persist its summary report.
+
+    A Run with non-finite metrics is recorded as diverged and leaves no metrics or
+    checkpoint, so the Shard continues and a later resume retries that Run.
+    """
     assert config.sample_sizes is not None
     assert config.report_name is not None
     retained_sizes_tuple = _resolve_retained_sample_sizes(
@@ -975,15 +981,24 @@ def run_sweep_shard(
     retained_checkpoint_run_ids: list[str] = []
     deleted_checkpoint_run_ids: list[str] = []
     missing_checkpoint_run_ids: list[str] = []
+    diverged_run_errors: dict[str, str] = {}
 
     for run_cfg in run_configs:
-        result, skipped, has_checkpoint = _execute_or_resume_run(
-            run_cfg,
-            dataset_adapter,
-            store,
-            resume=config.resume,
-            retained_sizes=retained_sizes,
-        )
+        try:
+            result, skipped, has_checkpoint = _execute_or_resume_run(
+                run_cfg,
+                dataset_adapter,
+                store,
+                resume=config.resume,
+                retained_sizes=retained_sizes,
+            )
+        except NonFiniteMetricError as exc:
+            # Artifacts from an earlier attempt would otherwise be analyzed as this Run.
+            store.delete_metrics(run_cfg.run_id)
+            store.delete_checkpoint(run_cfg.run_id)
+            executed_run_ids.append(run_cfg.run_id)
+            diverged_run_errors[run_cfg.run_id] = str(exc)
+            continue
         if skipped:
             skipped_run_ids.append(result.run_id)
         else:
@@ -1005,7 +1020,7 @@ def run_sweep_shard(
         sample_sizes=config.sample_sizes,
         checkpoint_retention=config.checkpoint_retention,
         retained_sample_sizes=retained_sizes_tuple,
-        total_runs=len(results),
+        total_runs=len(run_configs),
         executed_runs=len(executed_run_ids),
         skipped_runs=len(skipped_run_ids),
         executed_run_ids=tuple(executed_run_ids),
@@ -1015,6 +1030,8 @@ def run_sweep_shard(
         missing_checkpoint_run_ids=tuple(missing_checkpoint_run_ids),
         wall_seconds_total=sum(item.wall_seconds for item in results),
         results=tuple(results),
+        diverged_runs=len(diverged_run_errors),
+        diverged_run_errors=diverged_run_errors,
     )
     store.save_report(config.report_name, summary.to_dict())
     return summary

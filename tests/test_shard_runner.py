@@ -209,7 +209,7 @@ class _DivergingOnceAdapter:
             return DatasetSplitBundle(
                 train=TensorDataset(bad_images, bad_labels),
                 val=bundle.val,
-                test=None,
+                test=bundle.test,
                 num_classes=bundle.num_classes,
                 image_size=bundle.image_size,
                 train_indices=bundle.train_indices,
@@ -577,6 +577,96 @@ def test_sweep_shard_skip_on_resume_preserves_completed_json_and_runs_missing(
     assert overwritten.executed_runs == 1
     assert overwritten.skipped_runs == 0
     assert finished_path.stat().st_mtime_ns != 1_700_000_000_000_000_000
+
+
+def test_sweep_shard_records_divergent_run_continues_and_retries_it_on_resume(
+    tmp_path: Path,
+) -> None:
+    adapter = _DivergingOnceAdapter(
+        SyntheticDatasetAdapter(
+            image_size=32,
+            num_classes=9,
+            train_pool_size=16,
+            val_size=4,
+            test_size=4,
+        )
+    )
+    store = LocalArtifactStore(root=tmp_path)
+    config = SweepShardConfig(
+        dataset="synthetic",
+        seeds=(0,),
+        arms=("Short", "Narrow"),
+        sample_sizes=(8,),
+        steps=1,
+        batch_size=4,
+        image_size=32,
+        num_classes=9,
+        device="cpu",
+        resume=True,
+    )
+    diverged_id = "synthetic__Short__n8__s0"
+    finished_id = "synthetic__Narrow__n8__s0"
+
+    summary = run_sweep_shard(config, adapter, store)
+
+    assert summary.total_runs == 2
+    assert summary.executed_runs == 2
+    assert summary.diverged_runs == 1
+    assert summary.diverged_run_errors == {
+        diverged_id: "final_train_loss must be finite, got nan"
+    }
+    assert [result.run_id for result in summary.results] == [finished_id]
+    assert summary.retained_checkpoint_run_ids == (finished_id,)
+    assert summary.missing_checkpoint_run_ids == ()
+    assert store.has_metrics(diverged_id) is False
+    assert store.has_metrics(finished_id) is True
+    saved = store.load_report("shard_summary__synthetic__s0")
+    assert saved["diverged_run_errors"] == {
+        diverged_id: "final_train_loss must be finite, got nan"
+    }
+
+    resumed = run_sweep_shard(config, adapter, store)
+
+    assert resumed.skipped_run_ids == (finished_id,)
+    assert resumed.executed_run_ids == (diverged_id,)
+    assert resumed.diverged_runs == 0
+    assert resumed.diverged_run_errors == {}
+    assert store.has_metrics(diverged_id) is True
+
+
+def test_sweep_shard_divergent_rerun_removes_superseded_metrics_and_checkpoint(
+    tmp_path: Path,
+) -> None:
+    base_adapter = SyntheticDatasetAdapter(
+        image_size=32,
+        num_classes=9,
+        train_pool_size=16,
+        val_size=4,
+        test_size=4,
+    )
+    store = LocalArtifactStore(root=tmp_path)
+    config = SweepShardConfig(
+        dataset="synthetic",
+        seeds=(0,),
+        arms=("Short",),
+        sample_sizes=(8,),
+        steps=1,
+        batch_size=4,
+        image_size=32,
+        num_classes=9,
+        device="cpu",
+        resume=False,
+    )
+    run_id = "synthetic__Short__n8__s0"
+    run_sweep_shard(config, base_adapter, store)
+    assert store.has_metrics(run_id) is True
+    assert store.has_checkpoint(run_id) is True
+
+    rerun = run_sweep_shard(config, _DivergingOnceAdapter(base_adapter), store)
+
+    assert rerun.diverged_runs == 1
+    assert store.has_metrics(run_id) is False
+    assert store.has_checkpoint(run_id) is False
 
 
 def test_sweep_shard_recovers_from_tmp_files_truncated_json_and_incomplete_payload(

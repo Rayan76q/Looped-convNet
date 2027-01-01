@@ -175,6 +175,8 @@ If a **Colab Job** disconnects mid-**Shard**, run `colab sessions` and stop the 
 
 Resume matches a finished **Run** on dataset, **Arm**, **Sample Size**, seed, mode, and **Step** count, but not on learning rate or **Residual Scale**. If you launched a **Sweep** with the wrong settings, resubmit it with `--no-resume`.
 
+If a **Sweep** **Run** diverges (non-finite loss), the **Shard** records it under `diverged_run_errors` in its `shard_summary__*.json` report and continues with the next **Run**. A diverged **Run** keeps no metrics or checkpoint, so `looped-analyze` counts it as missing and resubmitting the same command retries it. Report any **Run** that still diverges, because its seed drops out of the paired comparisons.
+
 ## Running Jobs from Windows and browser notebook
 
 Because `google-colab-cli` supports Linux and macOS only, teammates on Windows or browsers use [colab/runner.ipynb](colab/runner.ipynb). It executes the exact same Python runner entrypoint as `looped-colab`.
